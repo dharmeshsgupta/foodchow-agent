@@ -158,6 +158,7 @@ def _init_state():
         "messages": [],
         "trace": [],
         "last_status": None,
+        "last_confidence": None,
         "pending_approval": None,
         "approval_owner_id": None,
         "last_ticket_id": None,
@@ -169,6 +170,7 @@ def _init_state():
 
 def _apply_turn_result(res: dict, owner_id: str):
     st.session_state["last_status"] = res.get("status")
+    st.session_state["last_confidence"] = res.get("confidence")
     st.session_state["pending_approval"] = res.get("approval")
     st.session_state["approval_owner_id"] = owner_id if res.get("approval") else None
     if res.get("ticket_id"):
@@ -209,6 +211,7 @@ def main():
             st.session_state["messages"] = []
             st.session_state["trace"] = []
             st.session_state["last_status"] = None
+            st.session_state["last_confidence"] = None
             st.session_state["pending_approval"] = None
             st.session_state["approval_owner_id"] = None
             st.session_state["last_ticket_id"] = None
@@ -236,6 +239,7 @@ def main():
                     if m.get("type") in ("human", "ai") and m.get("content")
                 ]
                 st.session_state["trace"] = conv.get("trace", [])
+                st.session_state["last_confidence"] = conv.get("confidence")
                 st.session_state["pending_approval"] = conv.get("pending_approval")
                 st.session_state["approval_owner_id"] = conv.get("user_id") if conv.get("pending_approval") else None
                 st.rerun()
@@ -248,11 +252,15 @@ def main():
         chat_col, trace_col = st.columns([2, 1])
 
         with chat_col:
-            if st.session_state["last_status"]:
-                st.caption(
-                    f"Status: `{st.session_state['last_status']}`"
-                    + (f" | Ticket: `{st.session_state['last_ticket_id']}`" if st.session_state["last_ticket_id"] else "")
-                )
+            if st.session_state["last_status"] or st.session_state["last_confidence"]:
+                parts = []
+                if st.session_state["last_status"]:
+                    parts.append(f"Status: `{st.session_state['last_status']}`")
+                if st.session_state["last_confidence"]:
+                    parts.append(f"Confidence: `{st.session_state['last_confidence']}`")
+                if st.session_state["last_ticket_id"]:
+                    parts.append(f"Ticket: `{st.session_state['last_ticket_id']}`")
+                st.caption(" | ".join(parts))
 
             for msg in st.session_state["messages"]:
                 with st.chat_message(msg["role"]):

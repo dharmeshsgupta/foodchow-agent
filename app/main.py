@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 import app.config as app_config
 from app.graph import _strip_resolved_question, build_graph, get_sqlite_checkpointer
-from app.rag import DATA, init_rag
+from app.rag import DATA, get_min_score, init_rag
 from app.tools import get_ticket, list_tickets
 
 
@@ -31,9 +31,21 @@ class ApproveRequest(BaseModel):
 class ChatResponse(BaseModel):
     reply: str
     status: Literal["answered", "needs_approval", "resolved", "escalated"]
+    confidence: Literal["high", "medium", "low"] = "low"
     approval: Optional[dict] = None
     ticket_id: Optional[str] = None
     trace: list[str]
+
+
+def compute_confidence(articles: list | None, min_score: float) -> Literal["high", "medium", "low"]:
+    """Map top retrieved article score to high / medium / low confidence."""
+    if not articles:
+        return "low"
+    top_score = float(articles[0].get("score", 0.0))
+    if top_score < min_score:
+        return "low"
+    high_cutoff = max(0.65, min_score + 0.15)
+    return "high" if top_score >= high_cutoff else "medium"
 
 
 def _get_user(x_user_id: Optional[str] = Header(default=None, alias="X-User-Id")) -> dict:
@@ -77,6 +89,7 @@ def _build_turn_response(
     thread_id: str,
     user_id: str,
     log_path: Path,
+    min_score: float,
     approver_id: Optional[str] = None,
 ) -> ChatResponse:
     new_trace = list(result.get("trace", [])[seen_trace:])
@@ -120,12 +133,14 @@ def _build_turn_response(
         {"id": a.get("id"), "score": round(float(a.get("score", 0.0)), 4)}
         for a in (result.get("articles") or [])
     ]
+    confidence = compute_confidence(articles, min_score)
     log_entry = {
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "thread_id": thread_id,
         "user_id": user_id,
         **({"approver_id": approver_id} if approver_id else {}),
         "status": status,
+        "confidence": confidence,
         "category": result.get("category"),
         "articles": articles,
         "tool_calls": tool_calls,
@@ -138,6 +153,7 @@ def _build_turn_response(
     return ChatResponse(
         reply=reply,
         status=status,
+        confidence=confidence,
         approval=approval,
         ticket_id=ticket_id,
         trace=new_trace,
@@ -177,6 +193,9 @@ def create_app(
     def get_log_path() -> Path:
         return Path(log_path) if log_path is not None else app_config.LOG_PATH
 
+    def resolve_min_score() -> float:
+        return float(min_score_fn()) if min_score_fn is not None else float(get_min_score())
+
     @api.get("/health")
     def health():
         return {"status": "ok"}
@@ -199,6 +218,7 @@ def create_app(
             thread_id=req.thread_id,
             user_id=user["id"],
             log_path=get_log_path(),
+            min_score=resolve_min_score(),
         )
 
     @api.post("/approve", response_model=ChatResponse)
@@ -239,6 +259,7 @@ def create_app(
             thread_id=req.thread_id,
             user_id=req.conversation_user_id,
             log_path=get_log_path(),
+            min_score=resolve_min_score(),
             approver_id=approver["id"],
         )
 
@@ -264,6 +285,7 @@ def create_app(
             "thread_id": thread_id,
             "user_id": owner_id,
             "category": values.get("category"),
+            "confidence": compute_confidence(values.get("articles"), resolve_min_score()),
             "tickets": values.get("tickets") or {},
             "pending_approval": pending,
             "messages": [

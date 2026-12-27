@@ -75,15 +75,23 @@ def _connect_ticket_db(db_path: Path | str | None = None) -> sqlite3.Connection:
 
 
 def list_tickets(db_path: Path | str | None = None) -> list[dict]:
-    with _connect_ticket_db(db_path) as conn:
-        rows = conn.execute("SELECT payload_json FROM tickets ORDER BY seq ASC").fetchall()
-    return [json.loads(r[0]) for r in rows]
+    conn = _connect_ticket_db(db_path)
+    try:
+        with conn:
+            rows = conn.execute("SELECT payload_json FROM tickets ORDER BY seq ASC").fetchall()
+        return [json.loads(r[0]) for r in rows]
+    finally:
+        conn.close()
 
 
 def get_ticket(ticket_id: str, db_path: Path | str | None = None) -> dict | None:
-    with _connect_ticket_db(db_path) as conn:
-        row = conn.execute("SELECT payload_json FROM tickets WHERE ticket_id = ?", (ticket_id,)).fetchone()
-    return json.loads(row[0]) if row else None
+    conn = _connect_ticket_db(db_path)
+    try:
+        with conn:
+            row = conn.execute("SELECT payload_json FROM tickets WHERE ticket_id = ?", (ticket_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+    finally:
+        conn.close()
 
 
 def current_user(config):
@@ -430,33 +438,36 @@ def mark_item_sold_out(outlet_id: str, item_name: str, config: RunnableConfig) -
 def make_ticket(config, issue, reason, priority="normal", db_path: Path | str | None = None, **details):
     user = current_user(config)
     created_at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-    with _connect_ticket_db(db_path) as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO tickets (ticket_id, status, priority, reason, issue, user_id, restaurant_id, payload_json, created_at)
-            VALUES (NULL, 'open', ?, ?, ?, ?, ?, '{}', ?)
-            """,
-            (priority, reason, issue, user["id"], user.get("restaurant_id"), created_at),
-        )
-        seq = cur.lastrowid
-        ticket_id = f"TKT-{seq:03d}"
-        ticket = {
-            "ticket_id": ticket_id,
-            "status": "open",
-            "priority": priority,
-            "reason": reason,
-            "issue": issue,
-            "user": user["id"],
-            "restaurant_id": user.get("restaurant_id"),
-            "created_at": created_at,
-            **details,
-        }
-        conn.execute(
-            "UPDATE tickets SET ticket_id = ?, payload_json = ? WHERE seq = ?",
-            (ticket_id, json.dumps(ticket), seq),
-        )
-        conn.commit()
-    return ticket
+    conn = _connect_ticket_db(db_path)
+    try:
+        with conn:
+            cur = conn.execute(
+                """
+                INSERT INTO tickets (ticket_id, status, priority, reason, issue, user_id, restaurant_id, payload_json, created_at)
+                VALUES (NULL, 'open', ?, ?, ?, ?, ?, '{}', ?)
+                """,
+                (priority, reason, issue, user["id"], user.get("restaurant_id"), created_at),
+            )
+            seq = cur.lastrowid
+            ticket_id = f"TKT-{seq:03d}"
+            ticket = {
+                "ticket_id": ticket_id,
+                "status": "open",
+                "priority": priority,
+                "reason": reason,
+                "issue": issue,
+                "user": user["id"],
+                "restaurant_id": user.get("restaurant_id"),
+                "created_at": created_at,
+                **details,
+            }
+            conn.execute(
+                "UPDATE tickets SET ticket_id = ?, payload_json = ? WHERE seq = ?",
+                (ticket_id, json.dumps(ticket), seq),
+            )
+        return ticket
+    finally:
+        conn.close()
 
 
 @tool
