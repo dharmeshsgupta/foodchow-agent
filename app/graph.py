@@ -45,8 +45,9 @@ class Triage(BaseModel):
     says_fixed: bool = Field(description="The user says the problem is solved and asks for nothing else")
     payment_dispute: bool = Field(
         description=(
-            "True ONLY when the user disputes a charge (charged twice, wrong amount, wants money back). "
-            "'Payment deducted but order not confirmed/pending' is NOT a dispute (set False)."
+            "True ONLY when the user says a charge is wrong (charged twice, duplicate charge, or wrong amount). "
+            "A refund request (e.g. 'I want my money back', 'refund order') or 'money deducted but order not confirmed' "
+            "is NOT a dispute (set False)."
         )
     )
 
@@ -116,10 +117,11 @@ _DISPUTE_KEYWORDS = (
     "duplicate",
     "wrong amount",
     "overcharg",
-    "money back",
-    "dispute",
     "extra charge",
     "unauthorized",
+    "charged wrong",
+    "incorrect amount",
+    "dispute",
 )
 
 _HUMAN_REQUEST_KEYWORDS = (
@@ -164,6 +166,11 @@ def _is_charge_dispute(messages, model_flag: bool) -> bool:
         return False
     text = _last_human_text(messages).lower()
     return any(kw in text for kw in _DISPUTE_KEYWORDS)
+
+
+def _strip_resolved_question(text: str) -> str:
+    cleaned = re.sub(r"\s*is it resolved[?.!]*\s*", " ", text, flags=re.IGNORECASE)
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
 def transcript(messages, limit=10):
@@ -223,7 +230,8 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
             (
                 "system",
                 "You classify support chats of FoodChow, a restaurant software company. Classify the LAST user message. "
-                "Note: 'payment deducted but order not confirmed/pending' is NOT a payment_dispute (set payment_dispute=false).",
+                "Note: payment_dispute is true ONLY when the user says a charge is wrong (charged twice or wrong amount). "
+                "A refund request or 'money deducted but order not confirmed' is NOT a payment_dispute (set payment_dispute=false).",
             ),
             ("human", transcript(state["messages"])),
         ])
@@ -392,7 +400,7 @@ Help articles:
         note = f"I have passed this to FoodChow support. Ticket {tickets[reason]} ({reason})."
         last = messages[-1]
         if last.type == "ai":
-            cleaned = re.sub(r"\s*is it resolved\?\s*", " ", last.text, flags=re.IGNORECASE).strip()
+            cleaned = _strip_resolved_question(last.text)
             reply = AIMessage(content=f"{cleaned}\n\n{note}" if cleaned else note, id=last.id)
         else:
             reply = AIMessage(content=note)

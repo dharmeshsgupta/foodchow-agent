@@ -146,3 +146,94 @@ def test_escalated_reply_does_not_ask_is_it_resolved():
     assert "Ticket TKT-001 (critical POS outage)" in final_text
     assert "is it resolved?" not in final_text.lower()
 
+
+
+def test_refund_request_wants_money_back_is_not_a_payment_dispute():
+    """Fix 1: 'wants money back' and refund requests are NOT payment disputes."""
+
+    def classify_fn(messages):
+        return Triage(
+            category="payment",
+            search_query="refund",
+            says_not_fixed=False,
+            says_fixed=False,
+            payment_dispute=True,  # simulate model over-flagging
+        )
+
+    def agent_fn(messages):
+        return AIMessage(content="Let me check refund eligibility for you. Is it resolved?")
+
+    g = build_graph(
+        llm_client=FakeLLM(classify_fn, agent_fn),
+        checkpointer=InMemorySaver(),
+        search_fn=_fake_search,
+        min_score_fn=lambda: 0.35,
+    )
+
+    for text, thread in (
+        ("I want my money back for order 1025", "mb1"),
+        ("Please refund order 1025", "mb2"),
+        ("Money deducted but order not confirmed", "mb3"),
+    ):
+        res = g.invoke({"messages": [("user", text)]}, _config("U2", thread))
+        assert res["escalate_reason"] == ""
+        assert list_tickets() == []
+
+    res_wrong = g.invoke(
+        {"messages": [("user", "You charged the wrong amount on order 1024")]},
+        _config("U2", "mb4"),
+    )
+    assert res_wrong["escalate_reason"] == "payment dispute"
+    assert len(list_tickets()) == 1
+
+
+def test_ticket_created_via_human_request_strips_is_it_resolved():
+    """Fix 2: whenever a ticket is created (including user asked for a human), reply never asks 'Is it resolved?'."""
+
+    def classify_fn(messages):
+        return Triage(
+            category="printer",
+            search_query="printer",
+            says_not_fixed=False,
+            says_fixed=False,
+            payment_dispute=False,
+        )
+
+    def agent_fn(messages):
+        if messages[-1].type == "tool":
+            return AIMessage(content="Sure, handing this over now. Is it resolved?")
+        return AIMessage(
+            content="",
+            tool_calls=[{"name": "create_support_ticket", "args": {"issue": "Need human", "priority": "normal"}, "id": "ht1"}],
+        )
+
+    g = build_graph(
+        llm_client=FakeLLM(classify_fn, agent_fn),
+        checkpointer=InMemorySaver(),
+        search_fn=_fake_search,
+        min_score_fn=lambda: 0.35,
+    )
+    res = g.invoke({"messages": [("user", "Please let me talk to a human")]}, _config("U2", "hum_strip"))
+    final_text = res["messages"][-1].text
+    assert "Ticket TKT-001" in final_text
+    assert "is it resolved" not in final_text.lower()
+
+
+def test_support_api_loads_search_model_on_startup_and_ui_timeout(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+    import ui.streamlit_app as ui_mod
+
+    called = []
+    monkeypatch.setattr(main_mod, "init_rag", lambda: called.append(True) or 0.35)
+    api = main_mod.create_app(db_path=tmp_path / "startup.db", log_path=tmp_path / "startup.jsonl")
+    with TestClient(api):
+        assert called == [True]
+
+    assert ui_mod.REQUEST_TIMEOUT == 180.0
+    client, close_after = ui_mod._client("http://127.0.0.1:8000")
+    try:
+        assert client.timeout.read == 180.0
+    finally:
+        if close_after:
+            client.close()

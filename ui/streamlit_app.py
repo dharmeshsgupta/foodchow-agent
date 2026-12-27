@@ -10,6 +10,7 @@ import httpx
 import streamlit as st
 
 DEFAULT_API_URL = os.getenv("FOODCHOW_SUPPORT_API_URL", "http://127.0.0.1:8000")
+REQUEST_TIMEOUT = 180.0
 USERS_FILE = Path(__file__).resolve().parent.parent / "foodchow_mock_data" / "data" / "users.json"
 
 FALLBACK_USERS = {
@@ -30,7 +31,7 @@ def load_users(users_path: Path = USERS_FILE) -> dict:
 def _client(base_url: str, client: Optional[httpx.Client] = None) -> tuple[httpx.Client, bool]:
     if client is not None:
         return client, False
-    return httpx.Client(base_url=base_url.rstrip("/"), timeout=30.0, trust_env=False), True
+    return httpx.Client(base_url=base_url.rstrip("/"), timeout=REQUEST_TIMEOUT, trust_env=False), True
 
 
 def _raise_for_api_error(resp: httpx.Response):
@@ -269,26 +270,28 @@ def main():
                 b1, b2 = st.columns(2)
                 if b1.button("Approve", type="primary", use_container_width=True):
                     try:
-                        res = send_approval(
-                            approver_id=selected_user,
-                            conversation_user_id=owner_id,
-                            thread_id=st.session_state["thread_id"],
-                            approved=True,
-                            base_url=api_url,
-                        )
+                        with st.spinner("Submitting approval..."):
+                            res = send_approval(
+                                approver_id=selected_user,
+                                conversation_user_id=owner_id,
+                                thread_id=st.session_state["thread_id"],
+                                approved=True,
+                                base_url=api_url,
+                            )
                         _apply_turn_result(res, owner_id)
                         st.rerun()
                     except Exception as e:
                         st.error(f"Approval failed: {e}")
                 if b2.button("Reject", use_container_width=True):
                     try:
-                        res = send_approval(
-                            approver_id=selected_user,
-                            conversation_user_id=owner_id,
-                            thread_id=st.session_state["thread_id"],
-                            approved=False,
-                            base_url=api_url,
-                        )
+                        with st.spinner("Submitting rejection..."):
+                            res = send_approval(
+                                approver_id=selected_user,
+                                conversation_user_id=owner_id,
+                                thread_id=st.session_state["thread_id"],
+                                approved=False,
+                                base_url=api_url,
+                            )
                         _apply_turn_result(res, owner_id)
                         st.rerun()
                     except Exception as e:
@@ -298,12 +301,13 @@ def main():
             if prompt:
                 st.session_state["messages"].append({"role": "user", "content": prompt})
                 try:
-                    res = send_chat(
-                        user_id=selected_user,
-                        thread_id=st.session_state["thread_id"],
-                        message=prompt,
-                        base_url=api_url,
-                    )
+                    with st.spinner("Waiting for FoodChow support..."):
+                        res = send_chat(
+                            user_id=selected_user,
+                            thread_id=st.session_state["thread_id"],
+                            message=prompt,
+                            base_url=api_url,
+                        )
                     _apply_turn_result(res, selected_user)
                     st.rerun()
                 except Exception as e:
@@ -316,7 +320,7 @@ def main():
                 st.info("Send a message to see classification, retrieved KB articles, tool calls, and escalation trace.")
             else:
                 for i, line in enumerate(trace_items, start=1):
-                    st.code(f"{i}. {line}", language="text")
+                    st.code(f"{i}. {line}", language="text", wrap_lines=True)
 
     with tab_tickets:
         st.subheader("Support Tickets")
@@ -361,7 +365,7 @@ def main():
                     if detail.get("steps_and_tool_results"):
                         st.markdown("**Steps & tool results:**")
                         for step in detail["steps_and_tool_results"]:
-                            st.code(step, language="text")
+                            st.code(step, language="text", wrap_lines=True)
                     if detail.get("order_and_restaurant_info"):
                         st.markdown("**Order & restaurant info:**")
                         st.json(detail["order_and_restaurant_info"])

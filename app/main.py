@@ -3,6 +3,7 @@
 import datetime
 import json
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -11,8 +12,8 @@ from langgraph.types import Command
 from pydantic import BaseModel
 
 import app.config as app_config
-from app.graph import build_graph, get_sqlite_checkpointer
-from app.rag import DATA
+from app.graph import _strip_resolved_question, build_graph, get_sqlite_checkpointer
+from app.rag import DATA, init_rag
 from app.tools import get_ticket, list_tickets
 
 
@@ -105,7 +106,7 @@ def _build_turn_response(
     elif ticket_id is not None:
         status = "escalated"
         approval = None
-        reply = messages[-1].text if messages else ""
+        reply = _strip_resolved_question(messages[-1].text) if messages else ""
     elif "conversation resolved" in new_trace:
         status = "resolved"
         approval = None
@@ -150,8 +151,15 @@ def create_app(
     search_fn=None,
     min_score_fn=None,
 ) -> FastAPI:
-    api = FastAPI(title="FoodChow Support API", version="0.1.0")
     runtime = {"graph": None}
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if search_fn is None and min_score_fn is None:
+            init_rag()
+        yield
+
+    api = FastAPI(title="FoodChow Support API", version="0.1.0", lifespan=lifespan)
 
     def get_graph():
         if runtime["graph"] is None:

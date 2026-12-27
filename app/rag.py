@@ -139,3 +139,9 @@ def get_min_score() -> float:
 def set_min_score(value: float | None):
     global _min_score
     _min_score = value
+
+
+def init_rag():
+    """Load the embedding model, Chroma vectorstore, and MIN_SCORE threshold."""
+    get_vectorstore()
+    return get_min_score()
