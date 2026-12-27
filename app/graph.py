@@ -3,14 +3,18 @@
 import json
 import operator
 import re
+import sqlite3
+from pathlib import Path
 from typing import Annotated, Literal
 
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
 
+import app.config as app_config
 from app.config import get_llm
 from app.permissions import check_permission
 from app.rag import DATA, get_min_score, search_kb
@@ -39,7 +43,12 @@ class Triage(BaseModel):
     search_query: str = Field(description="One standalone search query that uses the chat history")
     says_not_fixed: bool = Field(description="The user says an earlier solution did not work")
     says_fixed: bool = Field(description="The user says the problem is solved and asks for nothing else")
-    payment_dispute: bool = Field(description="The user disputes a charge, for example charged twice or wrong amount")
+    payment_dispute: bool = Field(
+        description=(
+            "True ONLY when the user disputes a charge (charged twice, wrong amount, wants money back). "
+            "'Payment deducted but order not confirmed/pending' is NOT a dispute (set False)."
+        )
+    )
 
 
 class State(MessagesState):
@@ -47,9 +56,114 @@ class State(MessagesState):
     says_fixed: bool
     articles: list
     trace: Annotated[list, operator.add]
+    permission_decisions: Annotated[list, operator.add]
     failed_attempts: int
     escalate_reason: str
     tickets: dict
+
+
+def get_sqlite_checkpointer(db_path: Path | str | None = None) -> SqliteSaver:
+    path = Path(db_path) if db_path is not None else app_config.TICKET_DB_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), check_same_thread=False)
+    saver = SqliteSaver(conn)
+    saver.setup()
+    return saver
+
+
+def _find_stuck_order_missing_payment(messages) -> str | None:
+    """Return an order_id checked in this turn that looks stuck/pending/not confirmed without payment check."""
+    human_indices = [i for i, m in enumerate(messages) if m.type == "human"]
+    if not human_indices:
+        return None
+    start = human_indices[-1]
+    user_text = str(messages[start].text).lower()
+    user_mentions_stuck = any(w in user_text for w in ("stuck", "pending", "not confirmed", "unconfirmed"))
+
+    stuck_orders = []
+    payment_checked = set()
+    for m in messages[start + 1 :]:
+        if m.type != "tool":
+            continue
+        try:
+            payload = json.loads(m.content) if isinstance(m.content, str) else {}
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict) or "error" in payload or "not_found" in payload:
+            continue
+        oid = payload.get("order_id")
+        if m.name in ("get_order", "get_order_status") and oid:
+            if (
+                payload.get("status") in ("pending", "failed")
+                or payload.get("sync_status") == "not_synced"
+                or user_mentions_stuck
+            ):
+                stuck_orders.append(str(oid))
+        elif m.name == "get_payment_status" and oid:
+            payment_checked.add(str(oid))
+
+    for oid in stuck_orders:
+        if oid not in payment_checked:
+            return oid
+    return None
+
+
+_DISPUTE_KEYWORDS = (
+    "twice",
+    "double",
+    "2 times",
+    "two times",
+    "duplicate",
+    "wrong amount",
+    "overcharg",
+    "money back",
+    "dispute",
+    "extra charge",
+    "unauthorized",
+)
+
+_HUMAN_REQUEST_KEYWORDS = (
+    "human",
+    "support agent",
+    "support team",
+    "support person",
+    "customer support",
+    "customer care",
+    "real person",
+    "representative",
+    "talk to someone",
+    "speak to someone",
+    "talk to a person",
+    "speak to a person",
+    "transfer me",
+    "create a ticket",
+    "open a ticket",
+    "raise a ticket",
+    "make a ticket",
+    "support ticket",
+    "log a ticket",
+    "connect me to",
+    "escalate",
+)
+
+
+def _last_human_text(messages) -> str:
+    for m in reversed(messages):
+        if m.type == "human":
+            return str(m.text)
+    return ""
+
+
+def _user_asked_for_human(messages) -> bool:
+    text = _last_human_text(messages).lower()
+    return any(kw in text for kw in _HUMAN_REQUEST_KEYWORDS)
+
+
+def _is_charge_dispute(messages, model_flag: bool) -> bool:
+    if not model_flag:
+        return False
+    text = _last_human_text(messages).lower()
+    return any(kw in text for kw in _DISPUTE_KEYWORDS)
 
 
 def transcript(messages, limit=10):
@@ -99,22 +213,27 @@ PRIORITY = {
 }
 
 
-def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn=None):
+def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn=None, db_path=None):
     resolve_llm = (lambda: llm_client) if llm_client is not None else get_llm
     kb_search = search_fn or search_kb
     min_score = min_score_fn or get_min_score
 
     def classify(state):
         triage = resolve_llm().with_structured_output(Triage).invoke([
-            ("system", "You classify support chats of FoodChow, a restaurant software company. Classify the LAST user message."),
+            (
+                "system",
+                "You classify support chats of FoodChow, a restaurant software company. Classify the LAST user message. "
+                "Note: 'payment deducted but order not confirmed/pending' is NOT a payment_dispute (set payment_dispute=false).",
+            ),
             ("human", transcript(state["messages"])),
         ])
+        is_dispute = _is_charge_dispute(state["messages"], triage.payment_dispute)
         articles = kb_search(triage.search_query)
         failed = 0 if triage.says_fixed else state.get("failed_attempts", 0) + int(triage.says_not_fixed)
         reason = ""
         if triage.category == "account_security":
             reason = "account security"
-        elif triage.payment_dispute:
+        elif is_dispute:
             reason = "payment dispute"
         elif failed >= 2:
             reason = "troubleshooting failed twice"
@@ -138,16 +257,54 @@ Rules:
 - Use tools to investigate before you answer about an order, payment, printer, kitchen screen, POS or menu.
 - Use get_restaurant to learn outlet IDs. If you do not know which outlet or printer, ask one short question.
 - For "my previous order", use the chat history and get_recent_orders.
+- If an order is stuck, pending, or not confirmed (or if get_order/get_order_status shows status="pending" or sync_status="not_synced"), ALWAYS also call get_payment_status for that order, compare the payment status with the order status and sync status, and tell the user clearly.
+- If payment was deducted/successful but the order is not confirmed or pending, check order (get_order/get_order_status), payment (get_payment_status), POS (get_pos_status), and kitchen screen (get_kds_status), compare them, and offer or run retry_order_sync (system asks confirmation). Create a ticket only if that fails or the user says it is not fixed.
 - For a refund: check_refund_eligibility, calculate_refund, then execute_refund. Do not ask for approval in chat, the system does that.
 - Use only tool results and the help articles. If a tool returns error or not_found, say so. Never guess.
 - Never say an action was done unless the tool result says it succeeded.
 - Call create_support_ticket only if the user asks for a human.
-- After giving a fix or steps, ask: "Is it resolved?"
+- After giving a fix or steps (when NOT escalating), ask: "Is it resolved?" Never ask "Is it resolved?" if you are escalating or creating a ticket.
 - Reply in the user's language, short and clear. Mention the article ID you used.
 
 Help articles:
 {articles}"""
-        return {"messages": [resolve_llm().bind_tools(TOOLS).invoke([SystemMessage(content=system)] + state["messages"])]}
+        bound = resolve_llm().bind_tools(TOOLS)
+        reply = bound.invoke([SystemMessage(content=system)] + state["messages"])
+        extra_trace = []
+        extra_permissions = []
+        extra_reason = state.get("escalate_reason", "")
+
+        if not getattr(reply, "tool_calls", None):
+            missing_oid = _find_stuck_order_missing_payment(state["messages"])
+            if missing_oid:
+                try:
+                    payment_res = TOOL_MAP["get_payment_status"].invoke({"order_id": missing_oid}, config)
+                except Exception as e:
+                    payment_res = {"error": f"{type(e).__name__}: {e}"}
+                pay_text = json.dumps(payment_res)
+                extra_trace.append(f"tool: get_payment_status({{'order_id': {missing_oid!r}}}) -> {pay_text[:200]}")
+                extra_permissions.append(
+                    {"tool": "get_payment_status", "args": {"order_id": missing_oid}, "level": "allow", "decision": "allowed"}
+                )
+                if "error" in payment_res:
+                    extra_reason = "backend failure"
+                elif payment_res.get("conflict"):
+                    extra_reason = "conflicting payment information"
+                payment_note = (
+                    f"\n\n[Payment check for order {missing_oid}]\n"
+                    f"get_payment_status result: {pay_text}\n"
+                    f"Compare this payment status with order {missing_oid}'s order/sync status and explain the comparison clearly to the user."
+                )
+                reply = bound.invoke([SystemMessage(content=system + payment_note)] + state["messages"])
+
+        out = {"messages": [reply]}
+        if extra_trace:
+            out["trace"] = extra_trace
+        if extra_permissions:
+            out["permission_decisions"] = extra_permissions
+        if extra_reason and extra_reason != state.get("escalate_reason", ""):
+            out["escalate_reason"] = extra_reason
+        return out
 
     def run_tools(state, config):
         # Pass 1: decide and collect approvals. Nothing runs here, because LangGraph
@@ -163,12 +320,17 @@ Help articles:
             plan.append((call, level, allowed, why))
 
         # Pass 2: run the allowed tools and apply the escalation rules in code
-        messages, trace, reason = [], [], state.get("escalate_reason", "")
+        messages, trace, permissions, reason = [], [], [], state.get("escalate_reason", "")
         for call, level, allowed, why in plan:
             name, args = call["name"], call["args"]
+            decision = why or "allowed"
             if name == "create_support_ticket":  # the ticket is built in "escalate", with full context
-                result = {"status": "a ticket will be created for the support team"}
-                reason = reason or "user asked for a human"
+                if _user_asked_for_human(state["messages"]):
+                    result = {"status": "a ticket will be created for the support team"}
+                    reason = reason or "user asked for a human"
+                else:
+                    result = {"denied": "create_support_ticket can only run when the user asks for a human"}
+                    decision = "denied: user did not ask for a human"
             elif not allowed:
                 result = {"denied": why}
             else:
@@ -190,7 +352,10 @@ Help articles:
             text = json.dumps(result)
             messages.append(ToolMessage(content=text, tool_call_id=call["id"], name=name))
             trace.append(f"tool: {name}({args}) -> {text[:200]}")
-        return {"messages": messages, "trace": trace, "escalate_reason": reason}
+            permissions.append(
+                {"tool": name, "args": args, "level": level, "decision": decision}
+            )
+        return {"messages": messages, "trace": trace, "permission_decisions": permissions, "escalate_reason": reason}
 
     def escalate(state, config):
         messages, reason = state["messages"], state.get("escalate_reason", "")
@@ -211,6 +376,7 @@ Help articles:
                 messages[start].text,
                 reason,
                 PRIORITY.get(reason, "normal"),
+                db_path=db_path,
                 steps_and_tool_results=list(state.get("trace", [])),
                 order_and_restaurant_info={
                     "restaurant": DATA["restaurants"].get(user.get("restaurant_id")),
@@ -225,7 +391,11 @@ Help articles:
             tickets[reason] = ticket["ticket_id"]
         note = f"I have passed this to FoodChow support. Ticket {tickets[reason]} ({reason})."
         last = messages[-1]
-        reply = AIMessage(content=f"{last.text}\n\n{note}", id=last.id) if last.type == "ai" else AIMessage(content=note)
+        if last.type == "ai":
+            cleaned = re.sub(r"\s*is it resolved\?\s*", " ", last.text, flags=re.IGNORECASE).strip()
+            reply = AIMessage(content=f"{cleaned}\n\n{note}" if cleaned else note, id=last.id)
+        else:
+            reply = AIMessage(content=note)
         return {
             "messages": [reply],
             "tickets": tickets,

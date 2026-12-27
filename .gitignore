@@ -5,6 +5,7 @@ __pycache__/
 .env
 chroma_db/
 *.db
+*.db-*
 logs/
 *.log
 .pytest_cache/

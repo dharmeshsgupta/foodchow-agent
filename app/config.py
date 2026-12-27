@@ -19,8 +19,12 @@ load_dotenv(BASE_DIR / ".env")
 MOCK_DATA_DIR = Path(os.getenv("FOODCHOW_DATA_DIR", BASE_DIR / "foodchow_mock_data"))
 CHROMA_DIR = Path(os.getenv("FOODCHOW_CHROMA_DIR", BASE_DIR / "chroma_db"))
 TICKET_DB_PATH = Path(os.getenv("FOODCHOW_DB_PATH", BASE_DIR / "foodchow.db"))
+LOG_PATH = Path(os.getenv("FOODCHOW_LOG_PATH", BASE_DIR / "logs" / "turns.jsonl"))
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 RETRY_BASE_DELAY = float(os.getenv("FOODCHOW_RETRY_DELAY", "0.05"))
+MOCK_API_URL = os.getenv("FOODCHOW_MOCK_API_URL", "http://127.0.0.1:8001")
+MOCK_API_TIMEOUT = float(os.getenv("FOODCHOW_MOCK_API_TIMEOUT", "2.0"))
+MOCK_API_TIMEOUT_DELAY = float(os.getenv("FOODCHOW_MOCK_API_TIMEOUT_DELAY", "5.0"))
 
 FORCE_BACKUP = False  # set True to test the backup (Gemini is skipped)
 

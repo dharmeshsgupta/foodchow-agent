@@ -1,6 +1,5 @@
-"""Tools and SQLite ticket store (moved from notebook Cell 8 with SQLite ticket trap fixed)."""
+"""Tools calling the mock FoodChow API via httpx and SQLite ticket store."""
 
-import copy
 import datetime
 import json
 import sqlite3
@@ -8,13 +7,47 @@ import time
 from pathlib import Path
 from typing import Literal, Optional
 
+import httpx
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 import app.config as app_config
-from app.rag import DATA
 
-FAIL = {"mode": None}  # None, "timeout", "unavailable", "invalid_json", "invalid_response", "conflict"
+FAIL = {"mode": None}  # kept for backward compatibility with Step 1 tests
+
+_custom_http_client: httpx.Client | None = None
+_default_http_client: httpx.Client | None = None
+_client_signature: tuple[str, float] | None = None
+
+_REQUIRED_KEYS = {
+    "restaurants": {"name", "city", "phone", "gst_rate_percent"},
+    "outlets": {"restaurant_id", "name", "online_ordering_enabled"},
+    "orders_all": {"orders"},
+    "orders": {"restaurant_id", "outlet_id", "status", "subtotal", "gst", "total", "sync_status", "kds_status", "placed_at", "channel"},
+    "payments": {"status", "method", "amount", "transaction_id", "refunded"},
+    "printers": {"outlet_id", "name", "status", "ip", "last_successful_print"},
+    "kds": {"status", "receive_online_orders"},
+    "menus": {"unpublished_changes", "items"},
+    "pos_terminals": {"outlet_id", "terminals"},
+}
+
+
+def set_http_client(client: httpx.Client | None):
+    global _custom_http_client
+    _custom_http_client = client
+
+
+def get_http_client() -> httpx.Client:
+    global _default_http_client, _client_signature
+    if _custom_http_client is not None:
+        return _custom_http_client
+    sig = (app_config.MOCK_API_URL, app_config.MOCK_API_TIMEOUT)
+    if _default_http_client is None or _client_signature != sig:
+        if _default_http_client is not None:
+            _default_http_client.close()
+        _default_http_client = httpx.Client(base_url=sig[0], timeout=sig[1], trust_env=False)
+        _client_signature = sig
+    return _default_http_client
 
 
 def _connect_ticket_db(db_path: Path | str | None = None) -> sqlite3.Connection:
@@ -66,25 +99,93 @@ def clean(order_id):
     return str(order_id).strip().lstrip("#")
 
 
+def _endpoint_for(table: str, key: str) -> tuple[str, str]:
+    if table == "restaurants":
+        return f"/restaurants/{key}", "restaurants"
+    if table == "outlets":
+        return f"/outlets/{key}", "outlets"
+    if table == "orders":
+        if not key:
+            return "/orders", "orders_all"
+        return f"/orders/{key}", "orders"
+    if table == "payments":
+        return f"/payments/{key}", "payments"
+    if table == "printers":
+        return f"/printers/{key}", "printers"
+    if table == "kds":
+        return f"/kds/{key}", "kds"
+    if table == "menus":
+        return f"/menus/{key}", "menus"
+    if table == "pos_terminals":
+        return f"/pos/{key}", "pos_terminals"
+    raise ValueError(f"unknown table: {table}")
+
+
+def _parse_json_dict(resp: httpx.Response, required_keys: set[str]):
+    if resp.status_code == 404:
+        return None
+    if resp.status_code == 504:
+        raise TimeoutError("API timeout")
+    if resp.status_code >= 500:
+        raise ConnectionError(f"API unavailable (HTTP {resp.status_code})")
+    if resp.status_code >= 400:
+        raise ValueError(f"invalid tool response (HTTP {resp.status_code})")
+    data = resp.json()
+    if not isinstance(data, dict) or not (required_keys <= set(data.keys())):
+        raise ValueError("invalid tool response")
+    return data
+
+
 def read(table, key):
-    """Every backend read goes through here: 3 tries, waiting a little longer each time, then a clear error."""
+    """Every backend read goes through here via httpx: 3 tries with increasing wait, then a clear error."""
+    if not key and table != "orders":
+        return None, None
+    path, schema_key = _endpoint_for(table, key)
+    required = _REQUIRED_KEYS[schema_key]
     error = ""
     for attempt in range(3):
         try:
-            if FAIL["mode"] == "timeout":
-                raise TimeoutError("API timeout")
-            if FAIL["mode"] == "unavailable":
-                raise ConnectionError("API unavailable")
-            if FAIL["mode"] == "invalid_json":
-                json.loads("{not json")
-            if FAIL["mode"] == "invalid_response":
-                raise ValueError("invalid tool response")
-            return copy.deepcopy(DATA[table].get(key)), None
-        except (TimeoutError, ConnectionError, ValueError) as e:
+            resp = get_http_client().get(path)
+            data = _parse_json_dict(resp, required)
+            if data is None:
+                return None, None
+            if table == "pos_terminals":
+                if not isinstance(data["terminals"], list):
+                    raise ValueError("invalid tool response")
+                return data["terminals"], None
+            if table == "orders" and not key:
+                if not isinstance(data["orders"], dict):
+                    raise ValueError("invalid tool response")
+                return data["orders"], None
+            return data, None
+        except (httpx.TimeoutException, httpx.HTTPError, TimeoutError, ConnectionError, ValueError, json.JSONDecodeError) as e:
             error = f"{type(e).__name__}: {e}"
             if attempt < 2 and app_config.RETRY_BASE_DELAY > 0:
                 time.sleep(app_config.RETRY_BASE_DELAY * (2 ** attempt))
     return None, {"error": error}
+
+
+def _action_post(path: str, json_body: dict | None = None) -> dict:
+    """Execute a mutating backend action once. Actions never retry."""
+    try:
+        resp = get_http_client().post(path, json=json_body)
+        if resp.status_code == 404:
+            detail = resp.json().get("detail") if resp.content else None
+            if isinstance(detail, dict) and "not_found" in detail:
+                return detail
+            return {"not_found": path}
+        if resp.status_code == 504:
+            raise TimeoutError("API timeout")
+        if resp.status_code >= 500:
+            raise ConnectionError(f"API unavailable (HTTP {resp.status_code})")
+        if resp.status_code >= 400:
+            raise ValueError(f"invalid tool response (HTTP {resp.status_code})")
+        data = resp.json()
+        if not isinstance(data, dict) or not any(k in data for k in ("status", "refunded", "not_found")):
+            raise ValueError("invalid tool response")
+        return data
+    except (httpx.TimeoutException, httpx.HTTPError, TimeoutError, ConnectionError, ValueError, json.JSONDecodeError) as e:
+        return {"error": f"{type(e).__name__}: {e}"}
 
 
 def outlet_record(outlet_id, config):
@@ -125,23 +226,19 @@ def outlet_table(table, outlet_id, config):
     return row
 
 
-def all_pos_offline(outlet_id):
-    terminals = DATA["pos_terminals"].get(outlet_id, [])
-    return bool(terminals) and all(t["status"] == "offline" for t in terminals)
-
-
 # ---------- read tools ----------
 @tool
 def get_restaurant(config: RunnableConfig, restaurant_id: Optional[str] = None) -> dict:
     """Get a restaurant and its outlet IDs. Leave restaurant_id empty for the user's own restaurant."""
     rid = restaurant_id or current_user(config).get("restaurant_id")
+    if not rid:
+        return {"not_found": rid}
     restaurant, error = read("restaurants", rid)
     if error:
         return error
     if not restaurant or not can_see(config, rid):
         return {"not_found": rid}
-    outlets = {o: v["name"] for o, v in DATA["outlets"].items() if v["restaurant_id"] == rid}
-    return {"restaurant_id": rid, **restaurant, "outlets": outlets}
+    return {"restaurant_id": rid, **restaurant}
 
 
 @tool
@@ -150,24 +247,18 @@ def get_outlet(outlet_id: str, config: RunnableConfig) -> dict:
     outlet, error = outlet_record(outlet_id, config)
     if error:
         return error
-    printers = {p: v["name"] for p, v in DATA["printers"].items() if v["outlet_id"] == outlet_id}
-    return {
-        "outlet_id": outlet_id,
-        **outlet,
-        "printers": printers,
-        "pos_terminals": DATA["pos_terminals"].get(outlet_id, []),
-    }
+    return {"outlet_id": outlet_id, **outlet}
 
 
 @tool
 def get_recent_orders(config: RunnableConfig) -> dict:
     """List the latest orders of the user's restaurant, newest first."""
-    _, error = read("orders", "")
+    orders, error = read("orders", "")
     if error:
         return error
     rows = [
         {"order_id": k, "status": v["status"], "total": v["total"], "placed_at": v["placed_at"]}
-        for k, v in DATA["orders"].items()
+        for k, v in (orders or {}).items()
         if can_see(config, v["restaurant_id"])
     ]
     return {"orders": sorted(rows, key=lambda r: r["placed_at"], reverse=True)[:8]}
@@ -198,10 +289,7 @@ def get_payment_status(order_id: str, config: RunnableConfig) -> dict:
         return error
     if not payment:
         return {"order_id": order["order_id"], "status": "no payment record"}
-    result = {"order_id": order["order_id"], **payment}
-    if FAIL["mode"] == "conflict":
-        result.update(gateway_status="failed", conflict=True)
-    return result
+    return {"order_id": order["order_id"], **payment}
 
 
 @tool
@@ -267,13 +355,17 @@ def check_refund_eligibility(order_id: str, config: RunnableConfig) -> dict:
 @tool
 def calculate_refund(order_id: str, config: RunnableConfig) -> dict:
     """Calculate the refund amount of an order."""
+    order, error = order_record(order_id, config)
+    if error:
+        reason = "payment service unavailable" if "error" in error else "order not found"
+        return {"order_id": clean(order_id), "refund_amount": 0, "reason": reason}
     ok, reason, amount = refund_state(order_id, config)
     if not ok:
         return {"order_id": clean(order_id), "refund_amount": 0, "reason": reason}
     return {
-        "order_id": clean(order_id),
+        "order_id": order["order_id"],
         "refund_amount": amount,
-        "gst_included": DATA["orders"][clean(order_id)]["gst"],
+        "gst_included": order["gst"],
     }
 
 
@@ -282,11 +374,10 @@ def execute_refund(order_id: str, config: RunnableConfig) -> dict:
     """Refund an order. The system asks for approval by itself."""
     if current_user(config)["role"] == "staff":
         return {"refunded": False, "reason": "staff cannot issue refunds"}
-    ok, reason, amount = refund_state(order_id, config)
+    ok, reason, _ = refund_state(order_id, config)
     if not ok:
         return {"refunded": False, "reason": reason}
-    DATA["payments"][clean(order_id)]["refunded"] = True
-    return {"refunded": True, "order_id": clean(order_id), "amount": amount}
+    return _action_post(f"/actions/execute-refund/{clean(order_id)}")
 
 
 # ---------- actions ----------
@@ -296,10 +387,7 @@ def send_test_print(printer_id: str, config: RunnableConfig) -> dict:
     printer, error = printer_record(printer_id, config)
     if error:
         return error
-    if printer["status"] != "online":
-        return {"status": "failed", "reason": f"printer is {printer['status']}, nothing was printed"}
-    DATA["printers"][printer_id]["last_successful_print"] = datetime.datetime.now().isoformat(timespec="seconds")
-    return {"status": "success", "printer_id": printer_id}
+    return _action_post(f"/actions/send-test-print/{printer['printer_id']}")
 
 
 @tool
@@ -308,10 +396,7 @@ def retry_order_sync(order_id: str, config: RunnableConfig) -> dict:
     order, error = order_record(order_id, config)
     if error:
         return error
-    if all_pos_offline(order["outlet_id"]):
-        return {"status": "failed", "reason": "all POS terminals of this outlet are offline"}
-    DATA["orders"][order["order_id"]]["sync_status"] = "synced"
-    return {"status": "success", "order_id": order["order_id"], "sync_status": "synced"}
+    return _action_post(f"/actions/retry-order-sync/{order['order_id']}")
 
 
 @tool
@@ -320,11 +405,7 @@ def resend_order_to_kds(order_id: str, config: RunnableConfig) -> dict:
     order, error = order_record(order_id, config)
     if error:
         return error
-    kds = DATA["kds"].get(order["outlet_id"], {})
-    if kds.get("status") != "online" or (order["channel"] == "online" and not kds.get("receive_online_orders")):
-        return {"status": "failed", "reason": "kitchen screen is offline or does not receive online orders"}
-    DATA["orders"][order["order_id"]]["kds_status"] = "sent"
-    return {"status": "success", "order_id": order["order_id"], "kds_status": "sent"}
+    return _action_post(f"/actions/resend-order-to-kds/{order['order_id']}")
 
 
 @tool
@@ -333,15 +414,7 @@ def publish_menu(outlet_id: str, config: RunnableConfig) -> dict:
     _, error = outlet_record(outlet_id, config)
     if error:
         return error
-    menu = DATA["menus"].get(outlet_id)
-    if not menu:
-        return {"not_found": outlet_id}
-    for item in menu["items"]:
-        item["online_price"] = item["pos_price"]
-        if item["stock"] == "sold_out":
-            item["online_available"] = False
-    menu["unpublished_changes"] = False
-    return {"status": "success", "outlet_id": outlet_id}
+    return _action_post(f"/actions/publish-menu/{outlet_id}")
 
 
 @tool
@@ -350,11 +423,7 @@ def mark_item_sold_out(outlet_id: str, item_name: str, config: RunnableConfig) -
     _, error = outlet_record(outlet_id, config)
     if error:
         return error
-    for item in DATA["menus"].get(outlet_id, {}).get("items", []):
-        if item["name"].lower() == item_name.lower():
-            item["stock"], item["online_available"] = "sold_out", False
-            return {"status": "success", "item": item["name"], "online_available": False}
-    return {"not_found": item_name}
+    return _action_post(f"/actions/mark-item-sold-out/{outlet_id}", json_body={"item_name": item_name})
 
 
 # ---------- human handoff ----------
