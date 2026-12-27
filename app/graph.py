@@ -51,10 +51,15 @@ class Triage(BaseModel):
             "is NOT a dispute (set False)."
         )
     )
+    language: Literal["en", "hi", "gu"] = Field(
+        default="en",
+        description="Language of the LAST user message: 'en' (English), 'hi' (Hindi), or 'gu' (Gujarati).",
+    )
 
 
 class State(MessagesState):
     category: str
+    language: str
     says_fixed: bool
     articles: list
     trace: Annotated[list, operator.add]
@@ -149,7 +154,59 @@ _HUMAN_REQUEST_KEYWORDS = (
     "connect me to",
     "escalate",
     "ticket",
+    "मानव",
+    "इंसान",
+    "सपोर्ट टीम",
+    "टिकट",
+    "માણસ",
+    "સપોર્ટ ટીમ",
+    "ટિકિટ",
 )
+
+OFFTOPIC_MESSAGES = {
+    "en": (
+        "I can only help with FoodChow restaurant support: POS, KDS, printers, "
+        "online ordering, payments, menu, setup and accounts."
+    ),
+    "hi": (
+        "मैं केवल FoodChow रेस्टोरेंट सहायता में मदद कर सकता हूँ: POS, KDS, प्रिंटर, "
+        "ऑनलाइन ऑर्डरिंग, पेमेंट, मेनू, सेटअप और अकाउंट्स।"
+    ),
+    "gu": (
+        "હું ફક્ત FoodChow રેસ્ટોરન્ટ સપોર્ટમાં જ મદદ કરી શકું છું: POS, KDS, પ્રિન્ટર, "
+        "ઓનલાઈન ઓર્ડરિંગ, પેમેન્ટ્સ, મેનુ, સેટઅપ અને એકાઉન્ટ્સ."
+    ),
+}
+
+CLOSE_MESSAGES = {
+    "en": "Glad it is resolved. I am closing this chat.",
+    "hi": "खुशी हुई कि समस्या हल हो गई। मैं यह चैट बंद कर रहा हूँ।",
+    "gu": "આનંદ થયો કે સમસ્યા ઉકેલાઈ ગઈ છે. હું આ ચેટ બંધ કરી રહ્યો છું.",
+}
+
+TICKET_NOTE_TEMPLATES = {
+    "en": "I have passed this to FoodChow support. Ticket {ticket_id} ({reason}).",
+    "hi": "मैंने इसे FoodChow सपोर्ट टीम को भेज दिया है। टिकट {ticket_id} ({reason})।",
+    "gu": "મેં આ FoodChow સપોર્ટ ટીમને મોકલી દીધું છે. ટિકિટ {ticket_id} ({reason}).",
+}
+
+
+def detect_language(text: str, model_lang: str = "en", fallback: str = "en") -> str:
+    for ch in text:
+        code = ord(ch)
+        if 0x0900 <= code <= 0x097F:
+            return "hi"
+        if 0x0A80 <= code <= 0x0AFF:
+            return "gu"
+    if model_lang in ("hi", "gu"):
+        return model_lang
+    lower = text.lower()
+    words = set(re.findall(r"[a-z]+", lower))
+    if words & {"nathi", "chhe", "maru", "tamaro", "kem", "shu"}:
+        return "gu"
+    if words & {"nahi", "karo", "kaise", "mera", "hamara", "kaam", "kya"}:
+        return "hi"
+    return fallback if fallback in ("en", "hi", "gu") else "en"
 
 
 def _last_human_text(messages) -> str:
@@ -166,7 +223,7 @@ def _user_asked_for_human(messages) -> bool:
 
 def _user_asked_for_refund(messages) -> bool:
     text = _last_human_text(messages).lower()
-    return "refund" in text or "money back" in text
+    return any(k in text for k in ("refund", "money back", "रिफंड", "पैसे वापस", "રિफંડ", "પૈસા પાછા"))
 
 
 def _find_eligible_unexecuted_refund(messages) -> str | None:
@@ -226,21 +283,14 @@ def after_classify(state):
 
 
 def offtopic(state):
-    return {
-        "messages": [
-            AIMessage(
-                content=(
-                    "I can only help with FoodChow restaurant support: POS, KDS, printers, "
-                    "online ordering, payments, menu, setup and accounts."
-                )
-            )
-        ]
-    }
+    lang = state.get("language", "en")
+    return {"messages": [AIMessage(content=OFFTOPIC_MESSAGES.get(lang, OFFTOPIC_MESSAGES["en"]))]}
 
 
 def close(state):
+    lang = state.get("language", "en")
     return {
-        "messages": [AIMessage(content="Glad it is resolved. I am closing this chat.")],
+        "messages": [AIMessage(content=CLOSE_MESSAGES.get(lang, CLOSE_MESSAGES["en"]))],
         "trace": ["conversation resolved"],
     }
 
@@ -272,6 +322,11 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
         category = triage.category
         if _user_asked_for_refund(state["messages"]) and category != "account_security":
             category = "payment"
+        lang = detect_language(
+            _last_human_text(state["messages"]),
+            model_lang=getattr(triage, "language", "en"),
+            fallback=state.get("language", "en"),
+        )
         is_dispute = _is_charge_dispute(state["messages"], triage.payment_dispute)
         asked_human = _user_asked_for_human(state["messages"])
         articles = kb_search(triage.search_query)
@@ -288,11 +343,12 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
         found = ", ".join(f"{a['id']} ({a['score']:.2f})" for a in articles)
         out = {
             "category": category,
+            "language": lang,
             "says_fixed": triage.says_fixed,
             "articles": articles,
             "failed_attempts": failed,
             "escalate_reason": reason,
-            "trace": [f"classify: {category} | search: {triage.search_query} | found: {found}"],
+            "trace": [f"classify: {category} ({lang}) | search: {triage.search_query} | found: {found}"],
         }
         if triage.says_fixed:
             out["weak_turns"] = 0
@@ -445,6 +501,7 @@ Help articles:
                 reason,
                 PRIORITY.get(reason, "normal"),
                 db_path=db_path,
+                thread_id=config.get("configurable", {}).get("thread_id"),
                 steps_and_tool_results=list(state.get("trace", [])),
                 order_and_restaurant_info={
                     "restaurant": DATA["restaurants"].get(user.get("restaurant_id")),
@@ -457,7 +514,9 @@ Help articles:
                 conversation_summary=transcript(messages, 8),
             )
             tickets[reason] = ticket["ticket_id"]
-        note = f"I have passed this to FoodChow support. Ticket {tickets[reason]} ({reason})."
+        lang = state.get("language", "en")
+        template = TICKET_NOTE_TEMPLATES.get(lang, TICKET_NOTE_TEMPLATES["en"])
+        note = template.format(ticket_id=tickets[reason], reason=reason)
         last = messages[-1]
         if last.type == "ai":
             cleaned = _strip_resolved_question(last.text)

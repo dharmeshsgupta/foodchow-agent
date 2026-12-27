@@ -94,6 +94,45 @@ def get_ticket(ticket_id: str, db_path: Path | str | None = None) -> dict | None
         conn.close()
 
 
+def reply_to_ticket(
+    ticket_id: str,
+    message: str,
+    support_user: dict,
+    resolve: bool = True,
+    db_path: Path | str | None = None,
+) -> dict | None:
+    conn = _connect_ticket_db(db_path)
+    try:
+        with conn:
+            row = conn.execute("SELECT payload_json FROM tickets WHERE ticket_id = ?", (ticket_id,)).fetchone()
+            if not row:
+                return None
+            ticket = json.loads(row[0])
+            now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+            replies = list(ticket.get("replies") or [])
+            if message.strip():
+                replies.append(
+                    {
+                        "user": support_user["id"],
+                        "name": support_user.get("name", support_user["id"]),
+                        "message": message.strip(),
+                        "created_at": now,
+                    }
+                )
+            ticket["replies"] = replies
+            if resolve:
+                ticket["status"] = "resolved"
+                ticket["resolved_by"] = support_user["id"]
+                ticket["resolved_at"] = now
+            conn.execute(
+                "UPDATE tickets SET status = ?, payload_json = ? WHERE ticket_id = ?",
+                (ticket["status"], json.dumps(ticket), ticket_id),
+            )
+        return ticket
+    finally:
+        conn.close()
+
+
 def current_user(config):
     return config["configurable"]["user"]
 

@@ -8,14 +8,15 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException
+from langchain_core.messages import AIMessage
 from langgraph.types import Command
 from pydantic import BaseModel
 
 import app.config as app_config
 from app.config import AllModelsFailedError
-from app.graph import _strip_resolved_question, build_graph, get_sqlite_checkpointer
+from app.graph import _strip_resolved_question, build_graph, detect_language, get_sqlite_checkpointer
 from app.rag import DATA, get_min_score, init_rag
-from app.tools import get_ticket, list_tickets
+from app.tools import get_ticket, list_tickets, reply_to_ticket
 
 
 class ChatRequest(BaseModel):
@@ -27,6 +28,24 @@ class ApproveRequest(BaseModel):
     conversation_user_id: str
     thread_id: str
     approved: bool
+
+
+class ReplyTicketRequest(BaseModel):
+    message: str
+    resolve: bool = True
+
+
+APPROVAL_WAIT_MESSAGES = {
+    "en": "Please answer the approval first",
+    "hi": "कृपया पहले स्वीकृति (Approve/Reject) का उत्तर दें।",
+    "gu": "કૃપા કરીને પહેલા મંજૂરી (Approve/Reject) નો જવાબ આપો.",
+}
+
+BUSY_MESSAGES = {
+    "en": "The assistant is busy, please try again in a minute",
+    "hi": "सहायक अभी व्यस्त है, कृपया एक मिनट में फिर से प्रयास करें।",
+    "gu": "સહાયક હાલમાં વ્યસ્ત છે, કૃપા કરીને એક મિનિટમાં ફરી પ્રયાસ કરો.",
+}
 
 
 class ChatResponse(BaseModel):
@@ -216,8 +235,9 @@ def create_app(
         prev = snapshot.values or {}
         pending = _pending_approval(snapshot)
         if pending is not None:
+            lang = prev.get("language") or detect_language(req.message)
             return ChatResponse(
-                reply="Please answer the approval first",
+                reply=APPROVAL_WAIT_MESSAGES.get(lang, APPROVAL_WAIT_MESSAGES["en"]),
                 status="needs_approval",
                 confidence=compute_confidence(prev.get("articles"), resolve_min_score()),
                 approval=pending,
@@ -232,8 +252,9 @@ def create_app(
         try:
             result = graph.invoke({"messages": [("user", req.message)]}, config)
         except AllModelsFailedError:
+            lang = detect_language(req.message, fallback=prev.get("language", "en"))
             return ChatResponse(
-                reply="The assistant is busy, please try again in a minute",
+                reply=BUSY_MESSAGES.get(lang, BUSY_MESSAGES["en"]),
                 status="answered",
                 confidence=compute_confidence(prev.get("articles"), resolve_min_score()),
                 approval=None,
@@ -325,6 +346,7 @@ def create_app(
             "thread_id": thread_id,
             "user_id": owner_id,
             "category": values.get("category"),
+            "language": values.get("language", "en"),
             "confidence": compute_confidence(values.get("articles"), resolve_min_score()),
             "tickets": values.get("tickets") or {},
             "pending_approval": pending,
@@ -356,6 +378,36 @@ def create_app(
         if not ticket:
             raise HTTPException(status_code=404, detail="Ticket not found")
         return ticket
+
+    @api.post("/tickets/{ticket_id}/reply")
+    def reply_ticket(ticket_id: str, req: ReplyTicketRequest, user: dict = Depends(_get_user)):
+        if user["role"] != "support":
+            raise HTTPException(status_code=403, detail="Support role required")
+        if not req.message.strip():
+            raise HTTPException(status_code=400, detail="Reply message cannot be empty")
+        resolved_db = Path(db_path) if db_path is not None else app_config.TICKET_DB_PATH
+        updated = reply_to_ticket(
+            ticket_id=ticket_id,
+            message=req.message,
+            support_user=user,
+            resolve=req.resolve,
+            db_path=resolved_db,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Ticket not found")
+
+        graph_thread_id = updated.get("thread_id")
+        if graph_thread_id:
+            graph = get_graph()
+            reply_msg = AIMessage(content=f"FoodChow Support ({user['name']}): {req.message.strip()}")
+            trace_note = f"support_reply ({ticket_id}): {req.message.strip()[:120]}"
+            if req.resolve:
+                trace_note += " | ticket resolved"
+            graph.update_state(
+                {"configurable": {"thread_id": graph_thread_id}},
+                {"messages": [reply_msg], "trace": [trace_note]},
+            )
+        return updated
 
     return api
 

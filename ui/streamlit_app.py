@@ -150,6 +150,28 @@ def fetch_ticket(
             c.close()
 
 
+def send_ticket_reply(
+    user_id: str,
+    ticket_id: str,
+    message: str,
+    resolve: bool = True,
+    base_url: str = DEFAULT_API_URL,
+    client: Optional[httpx.Client] = None,
+) -> dict:
+    c, close_after = _client(base_url, client)
+    try:
+        resp = c.post(
+            f"/tickets/{ticket_id}/reply",
+            headers={"X-User-Id": user_id},
+            json={"message": message, "resolve": resolve},
+        )
+        _raise_for_api_error(resp)
+        return resp.json()
+    finally:
+        if close_after:
+            c.close()
+
+
 def _init_state():
     api_url = os.getenv("FOODCHOW_SUPPORT_API_URL", DEFAULT_API_URL)
     defaults = {
@@ -271,15 +293,37 @@ def main():
         chat_col, trace_col = st.columns([2, 1])
 
         with chat_col:
-            if st.session_state["last_status"] or st.session_state["last_confidence"]:
-                parts = []
-                if st.session_state["last_status"]:
-                    parts.append(f"Status: `{st.session_state['last_status']}`")
-                if st.session_state["last_confidence"]:
-                    parts.append(f"Confidence: `{st.session_state['last_confidence']}`")
-                if st.session_state["last_ticket_id"]:
-                    parts.append(f"Ticket: `{st.session_state['last_ticket_id']}`")
-                st.caption(" | ".join(parts))
+            header_col, refresh_col = st.columns([4, 1])
+            with header_col:
+                if st.session_state["last_status"] or st.session_state["last_confidence"]:
+                    parts = []
+                    if st.session_state["last_status"]:
+                        parts.append(f"Status: `{st.session_state['last_status']}`")
+                    if st.session_state["last_confidence"]:
+                        parts.append(f"Confidence: `{st.session_state['last_confidence']}`")
+                    if st.session_state["last_ticket_id"]:
+                        parts.append(f"Ticket: `{st.session_state['last_ticket_id']}`")
+                    st.caption(" | ".join(parts))
+            if refresh_col.button("Refresh chat", use_container_width=True):
+                try:
+                    conv = fetch_conversation(
+                        user_id=selected_user,
+                        thread_id=st.session_state["thread_id"],
+                        owner_user_id=load_owner,
+                        base_url=api_url,
+                    )
+                    st.session_state["messages"] = [
+                        {"role": "user" if m["type"] == "human" else "assistant", "content": m["content"]}
+                        for m in conv.get("messages", [])
+                        if m.get("type") in ("human", "ai") and m.get("content")
+                    ]
+                    st.session_state["trace"] = conv.get("trace", [])
+                    st.session_state["last_confidence"] = conv.get("confidence")
+                    st.session_state["pending_approval"] = conv.get("pending_approval")
+                    st.session_state["approval_owner_id"] = conv.get("user_id") if conv.get("pending_approval") else None
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Could not refresh chat: {e}")
 
             for msg in st.session_state["messages"]:
                 with st.chat_message(msg["role"]):
@@ -398,10 +442,13 @@ def main():
                     chosen_id = st.selectbox("Select ticket for full details", options=ticket_ids)
                     detail = fetch_ticket(selected_user, chosen_id, base_url=api_url)
                     st.markdown(f"### {detail['ticket_id']} — {detail.get('reason')}")
+                    raw_thread = detail.get("thread_id") or ""
+                    owner_prefix = f"{detail.get('user')}-"
+                    short_thread = raw_thread[len(owner_prefix):] if raw_thread.startswith(owner_prefix) else raw_thread
                     st.write(
                         f"**Status:** `{detail.get('status')}` | **Priority:** `{detail.get('priority')}` | "
                         f"**User:** `{detail.get('user')}` | **Restaurant:** `{detail.get('restaurant_id')}` | "
-                        f"**Created:** `{detail.get('created_at')}`"
+                        f"**Thread ID:** `{short_thread or 'n/a'}` | **Created:** `{detail.get('created_at')}`"
                     )
                     st.markdown("**Customer issue:**")
                     st.write(detail.get("issue"))
@@ -415,6 +462,31 @@ def main():
                     if detail.get("order_and_restaurant_info"):
                         st.markdown("**Order & restaurant info:**")
                         st.json(detail["order_and_restaurant_info"])
+                    if detail.get("replies"):
+                        st.markdown("**Support replies:**")
+                        for rep in detail["replies"]:
+                            st.info(f"{rep.get('name', rep.get('user'))} ({rep.get('created_at')}): {rep.get('message')}")
+
+                    st.markdown("**Reply to customer:**")
+                    reply_text = st.text_area("Message", key=f"ticket_reply_text_{chosen_id}")
+                    mark_resolved = st.checkbox("Mark ticket resolved", value=True, key=f"ticket_resolve_{chosen_id}")
+                    if st.button("Send reply", type="primary", key=f"send_reply_{chosen_id}"):
+                        if not reply_text.strip():
+                            st.warning("Please enter a reply message.")
+                        else:
+                            try:
+                                with st.spinner("Sending reply..."):
+                                    send_ticket_reply(
+                                        user_id=selected_user,
+                                        ticket_id=chosen_id,
+                                        message=reply_text,
+                                        resolve=mark_resolved,
+                                        base_url=api_url,
+                                    )
+                                st.success(f"Reply sent for {chosen_id}" + (" and marked resolved." if mark_resolved else "."))
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Could not send reply: {e}")
             except Exception as e:
                 st.error(f"Could not load tickets: {e}")
 

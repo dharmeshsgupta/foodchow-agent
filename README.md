@@ -100,13 +100,13 @@ flowchart LR
 - [`app/rag.py`](app/rag.py) — Loads the 9 JSON files from `foodchow_mock_data/data/` into `DATA`, splits the 19 `KB-*.md` files on `##` headings into 76 chunks, indexes them in Chroma (`foodchow_kb`, cosine space) using `paraphrase-multilingual-MiniLM-L12-v2`, computes `MIN_SCORE` from `eval/retrieval_questions.json`, and provides `search_kb()` and `init_rag()`.
 - [`app/tools.py`](app/tools.py) — Defines 20 `@tool` functions that talk to `mock_api` using `httpx.Client(trust_env=False)`. Reads (`read()`) try 3 times with increasing delays (`0.05s`, `0.10s`) and check response keys. Actions (`_action_post()`) run once and never retry. Also stores tickets in a SQLite `tickets` table (`make_ticket`, `list_tickets`, `get_ticket`).
 - [`app/permissions.py`](app/permissions.py) — Code-level `check_permission()` (`REFUND_LIMIT = 500`, `NEEDS_CONFIRM` tools, staff refund block, support approval for refunds over 500 rupees).
-- [`app/graph.py`](app/graph.py) — Builds the LangGraph `StateGraph` (`classify`, `agent`, `run_tools`, `escalate`, `offtopic`, `close`), `SqliteSaver` memory helper, stuck-order payment-check fallback, human-request check for `create_support_ticket`, and `"Is it resolved?"` removal when creating a ticket.
-- [`app/main.py`](app/main.py) — FastAPI Support API (port `8000`) with `X-User-Id` login, startup RAG preload via `lifespan`, `confidence` calculation (`high`/`medium`/`low`), SQLite memory, `/approve` (server-side role lookup), `/conversations/{thread_id}`, support-only `/tickets`, and JSONL turn logging (`logs/turns.jsonl`).
+- [`app/graph.py`](app/graph.py) — Builds the LangGraph `StateGraph` (`classify`, `agent`, `run_tools`, `escalate`, `offtopic`, `close`), `SqliteSaver` memory helper, stuck-order payment-check fallback, eligible-refund auto-execution, human-request check for `create_support_ticket`, Hindi/Gujarati language detection & localized fixed messages, and `"Is it resolved?"` removal when creating a ticket.
+- [`app/main.py`](app/main.py) — FastAPI Support API (port `8000`) with `X-User-Id` login, startup RAG preload via `lifespan`, `confidence` calculation (`high`/`medium`/`low`), SQLite memory, `/approve` (owner or support only), `/conversations/{thread_id}`, support-only `/tickets` and `/tickets/{ticket_id}/reply` (delivering replies into the user's chat and resolving tickets), and JSONL turn logging (`logs/turns.jsonl`).
 - [`mock_api/main.py`](mock_api/main.py) — FastAPI Mock FoodChow Backend (port `8001`) serving all restaurant/outlet/order/payment/device/menu records and actions, plus `/test/fail` (`timeout`, `unavailable`, `invalid_json`, `invalid_response`, `conflict`) and `/test/reset`.
-- [`ui/streamlit_app.py`](ui/streamlit_app.py) — Streamlit UI calling port `8000` with a `180s` timeout and loading spinners: user picker (`U1`, `U2`, `U3`, `S1`), chat box, `New chat` and `Load thread`, `Approve` and `Reject` buttons, confidence label, wrapped Trace View (`wrap_lines=True`), and Support Tickets tab.
+- [`ui/streamlit_app.py`](ui/streamlit_app.py) — Streamlit UI calling port `8000` with a `180s` timeout and loading spinners: user picker (`U1`, `U2`, `U3`, `S1`), chat box, `New chat`, `Load thread`, `Refresh chat`, `Approve`/`Reject` (or `Send to FoodChow support` for `support_approval`), confidence label, wrapped Trace View (`wrap_lines=True`), and Support Tickets tab with customer reply & resolve controls.
 - [`scripts/demo.py`](scripts/demo.py) — Runs the 20-question retrieval test and 24 demo runs covering all 13 demo scenarios (`--offline` or live).
 - [`eval/scenarios.json`](eval/scenarios.json) & [`scripts/evaluate.py`](scripts/evaluate.py) — 18 test scenarios with expected category, article, tools, and escalation; prints `PASS`/`FAIL` and a total score (`--offline` or live).
-- [`tests/`](tests/) — 39 pytest tests using `FakeLLM`, `FakeEmbeddings`, `TestClient`, live `uvicorn` servers, and Streamlit `AppTest`.
+- [`tests/`](tests/) — 52 pytest tests using `FakeLLM`, `FakeEmbeddings`, `TestClient`, live `uvicorn` servers, and Streamlit `AppTest`.
 
 ---
 
@@ -180,6 +180,7 @@ All endpoints except `/health` require header `X-User-Id` (`U1`, `U2`, `U3`, or 
 - `GET /conversations/{thread_id}?user_id=...` -> Saved messages, `category`, `confidence`, `tickets`, `pending_approval`, and `trace` (`S1` can pass `?user_id=...` for any user)
 - `GET /tickets` -> All SQLite tickets (`S1` support role only; `403` for others)
 - `GET /tickets/{ticket_id}` -> Single ticket by ID (`S1` support role only; `403` for others)
+- `POST /tickets/{ticket_id}/reply` `{message, resolve}` -> Saves support reply, marks ticket `resolved` if `resolve=true`, and appends the reply to the user's conversation (`S1` support role only; `403` for others)
 
 ### Mock FoodChow API (`mock_api/main.py`, port `8001`)
 - **Health & Test Switch:** `GET /health`, `GET /test/fail`, `POST /test/fail` (`timeout`, `unavailable`, `invalid_json`, `invalid_response`, `conflict`, or `null`), `POST /test/reset`
@@ -226,11 +227,10 @@ All 13 scenarios from [AGENTS.md](AGENTS.md) are backed by records in `foodchow_
 ## 7. Known Limitations & Future Improvements
 
 ### Known Limitations
-- **Tests and `--offline` scripts use fake models:** The 39 pytest tests, `scripts/demo.py --offline`, and `scripts/evaluate.py --offline` run with `FakeLLM` and `FakeEmbeddings`. Live Gemini/HF/Groq calls and downloading `paraphrase-multilingual-MiniLM-L12-v2` require internet access and API keys.
-- **Bonus steps 8 and 9 are not built yet:** Support-agent reply-to-chat in the UI, Hindi/Gujarati fixed messages (Step 8), and supervisor/specialist routing with token-cost logging (Step 9) are not implemented.
+- **Tests and `--offline` scripts use fake models:** The 52 pytest tests, `scripts/demo.py --offline`, and `scripts/evaluate.py --offline` run with `FakeLLM` and `FakeEmbeddings`. Live Gemini/HF/Groq calls and downloading `paraphrase-multilingual-MiniLM-L12-v2` require internet access and API keys.
+- **Bonus step 9 is not built yet:** Supervisor/specialist routing with token-cost logging and history trimming (Step 9) is not implemented.
 - **Mock backend state is in memory:** `mock_api/main.py` stores restaurant/order/menu/device data in memory (reset via `POST /test/reset` or restart), while conversation history and tickets persist in SQLite (`foodchow.db`).
-- **Mock auth & English keyword checks:** Login uses the `X-User-Id` header, and `_is_charge_dispute` / `_user_asked_for_human` check English keywords.
+- **Mock auth & keyword checks:** Login uses the `X-User-Id` header, and keyword guards target English plus key Hindi/Gujarati terms.
 
 ### Future Improvements
-- Add support replies in the ticket view so a support agent's response appears in the customer's chat, plus Hindi and Gujarati support.
 - Split the agent into specialist sub-agents (`devices`, `ordering`, `payments`, `account`) with token logging and history trimming.
