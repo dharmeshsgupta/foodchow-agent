@@ -52,9 +52,18 @@ class ChatResponse(BaseModel):
     reply: str
     status: Literal["answered", "needs_approval", "resolved", "escalated"]
     confidence: Literal["high", "medium", "low"] = "low"
+    specialist: Optional[str] = None
+    tokens: dict = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    token_totals: dict = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     approval: Optional[dict] = None
     ticket_id: Optional[str] = None
     trace: list[str]
+
+
+def _sum_tokens(entries: list[dict] | None) -> dict:
+    inp = sum(int(e.get("input_tokens", 0)) for e in (entries or []))
+    out = sum(int(e.get("output_tokens", 0)) for e in (entries or []))
+    return {"input_tokens": inp, "output_tokens": out, "total_tokens": inp + out}
 
 
 def compute_confidence(articles: list | None, min_score: float) -> Literal["high", "medium", "low"]:
@@ -106,6 +115,7 @@ def _build_turn_response(
     seen_trace: int,
     seen_msgs: int,
     seen_perms: int,
+    seen_tokens: int,
     thread_id: str,
     user_id: str,
     log_path: Path,
@@ -114,6 +124,9 @@ def _build_turn_response(
 ) -> ChatResponse:
     new_trace = list(result.get("trace", [])[seen_trace:])
     new_perms = list(result.get("permission_decisions", [])[seen_perms:])
+    all_usage = list(result.get("token_usage", []))
+    turn_tokens = _sum_tokens(all_usage[seen_tokens:])
+    token_totals = _sum_tokens(all_usage)
     messages = result.get("messages", [])
     tool_calls, tool_results = _extract_turn_tools(messages, seen_msgs)
 
@@ -162,6 +175,10 @@ def _build_turn_response(
         "status": status,
         "confidence": confidence,
         "category": result.get("category"),
+        "specialist": result.get("specialist"),
+        "input_tokens": turn_tokens["input_tokens"],
+        "output_tokens": turn_tokens["output_tokens"],
+        "total_tokens": turn_tokens["total_tokens"],
         "articles": articles,
         "tool_calls": tool_calls,
         "tool_results": tool_results,
@@ -174,6 +191,9 @@ def _build_turn_response(
         reply=reply,
         status=status,
         confidence=confidence,
+        specialist=result.get("specialist"),
+        tokens=turn_tokens,
+        token_totals=token_totals,
         approval=approval,
         ticket_id=ticket_id,
         trace=new_trace,
@@ -248,6 +268,7 @@ def create_app(
         seen_trace = len(prev.get("trace", []))
         seen_msgs = len(prev.get("messages", []))
         seen_perms = len(prev.get("permission_decisions", []))
+        seen_tokens = len(prev.get("token_usage", []))
 
         try:
             result = graph.invoke({"messages": [("user", req.message)]}, config)
@@ -257,6 +278,7 @@ def create_app(
                 reply=BUSY_MESSAGES.get(lang, BUSY_MESSAGES["en"]),
                 status="answered",
                 confidence=compute_confidence(prev.get("articles"), resolve_min_score()),
+                token_totals=_sum_tokens(prev.get("token_usage", [])),
                 approval=None,
                 ticket_id=None,
                 trace=["error: all models failed"],
@@ -266,6 +288,7 @@ def create_app(
             seen_trace=seen_trace,
             seen_msgs=seen_msgs,
             seen_perms=seen_perms,
+            seen_tokens=seen_tokens,
             thread_id=req.thread_id,
             user_id=user["id"],
             log_path=get_log_path(),
@@ -296,6 +319,7 @@ def create_app(
         seen_trace = len(prev.get("trace", []))
         seen_msgs = len(prev.get("messages", []))
         seen_perms = len(prev.get("permission_decisions", []))
+        seen_tokens = len(prev.get("token_usage", []))
 
         # Approver's role ALWAYS comes from server data (DATA["users"]), never from request body.
         try:
@@ -308,6 +332,7 @@ def create_app(
                 reply="The assistant is busy, please try again in a minute",
                 status="answered",
                 confidence=compute_confidence(prev.get("articles"), resolve_min_score()),
+                token_totals=_sum_tokens(prev.get("token_usage", [])),
                 approval=None,
                 ticket_id=None,
                 trace=["error: all models failed"],
@@ -317,6 +342,7 @@ def create_app(
             seen_trace=seen_trace,
             seen_msgs=seen_msgs,
             seen_perms=seen_perms,
+            seen_tokens=seen_tokens,
             thread_id=req.thread_id,
             user_id=req.conversation_user_id,
             log_path=get_log_path(),
@@ -346,8 +372,10 @@ def create_app(
             "thread_id": thread_id,
             "user_id": owner_id,
             "category": values.get("category"),
+            "specialist": values.get("specialist"),
             "language": values.get("language", "en"),
             "confidence": compute_confidence(values.get("articles"), resolve_min_score()),
+            "token_totals": _sum_tokens(values.get("token_usage", [])),
             "tickets": values.get("tickets") or {},
             "pending_approval": pending,
             "messages": [

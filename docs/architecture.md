@@ -11,9 +11,11 @@
    - Preloads the embedding model, Chroma vectorstore, and `MIN_SCORE` via `init_rag()` in its `lifespan` startup hook (skipped when tests inject custom `search_fn`/`min_score_fn`).
    - Saves conversation checkpoints in SQLite (`SqliteSaver` in `foodchow.db`) and appends one JSON line per turn to `logs/turns.jsonl`.
 
-3. **Agent & Permission Rules (`app/graph.py`, `app/permissions.py`, `app/config.py`)**
+3. **Supervisor, Specialists & Permission Rules (`app/graph.py`, `app/permissions.py`, `app/config.py`)**
+   - `classify()` acts as supervisor, routing to one of four specialists (`devices`, `ordering`, `payments`, `account`) with scoped tools (`SPECIALIST_TOOLS`) and short domain prompts (`SPECIALIST_PROMPTS`).
+   - `trim_messages_at_user_boundary()` keeps only the recent `MAX_HISTORY_MESSAGES` (`8`) cut on a `HumanMessage` boundary; `extract_token_usage()` records per-turn and cumulative tokens.
    - `SafeLLM` tries Gemini (`GEMINI_MODEL`, default `gemini-3.1-flash-lite`), then Hugging Face, then Groq (`openai/gpt-oss-120b`), cleaning Gemini fields with `text_only()` for backup models.
-   - `check_permission()` enforces rules in Python: staff cannot refund, managers confirm up to `500` rupees, refunds over `500` rupees need `support_approval`, and sync/KDS/menu changes need confirmation.
+   - `check_permission()` enforces rules in Python across all specialists: staff cannot refund, managers confirm up to `500` rupees, refunds over `500` rupees need `support_approval`, and sync/KDS/menu changes need confirmation.
    - `run_tools()` collects all `interrupt(...)` approvals in Pass 1 before running any tool in Pass 2.
    - Code checks block false `payment_dispute` flags on refund/deducted-pending messages, block `create_support_ticket` unless the user asked for a human, run `get_payment_status` when a stuck/pending order skipped it, and strip `"Is it resolved?"` whenever a ticket is created.
 

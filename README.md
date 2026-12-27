@@ -100,13 +100,13 @@ flowchart LR
 - [`app/rag.py`](app/rag.py) — Loads the 9 JSON files from `foodchow_mock_data/data/` into `DATA`, splits the 19 `KB-*.md` files on `##` headings into 76 chunks, indexes them in Chroma (`foodchow_kb`, cosine space) using `paraphrase-multilingual-MiniLM-L12-v2`, computes `MIN_SCORE` from `eval/retrieval_questions.json`, and provides `search_kb()` and `init_rag()`.
 - [`app/tools.py`](app/tools.py) — Defines 20 `@tool` functions that talk to `mock_api` using `httpx.Client(trust_env=False)`. Reads (`read()`) try 3 times with increasing delays (`0.05s`, `0.10s`) and check response keys. Actions (`_action_post()`) run once and never retry. Also stores tickets in a SQLite `tickets` table (`make_ticket`, `list_tickets`, `get_ticket`).
 - [`app/permissions.py`](app/permissions.py) — Code-level `check_permission()` (`REFUND_LIMIT = 500`, `NEEDS_CONFIRM` tools, staff refund block, support approval for refunds over 500 rupees).
-- [`app/graph.py`](app/graph.py) — Builds the LangGraph `StateGraph` (`classify`, `agent`, `run_tools`, `escalate`, `offtopic`, `close`), `SqliteSaver` memory helper, stuck-order payment-check fallback, eligible-refund auto-execution, human-request check for `create_support_ticket`, Hindi/Gujarati language detection & localized fixed messages, and `"Is it resolved?"` removal when creating a ticket.
-- [`app/main.py`](app/main.py) — FastAPI Support API (port `8000`) with `X-User-Id` login, startup RAG preload via `lifespan`, `confidence` calculation (`high`/`medium`/`low`), SQLite memory, `/approve` (owner or support only), `/conversations/{thread_id}`, support-only `/tickets` and `/tickets/{ticket_id}/reply` (delivering replies into the user's chat and resolving tickets), and JSONL turn logging (`logs/turns.jsonl`).
+- [`app/graph.py`](app/graph.py) — Builds the LangGraph supervisor/specialist `StateGraph` (`classify` supervisor -> `devices`, `ordering`, `payments`, `account` specialists, `run_tools`, `escalate`, `offtopic`, `close`), `SqliteSaver` memory helper, user-boundary message trimming (`trim_messages_at_user_boundary`, `MAX_HISTORY_MESSAGES = 8`), per-turn token usage extraction (`extract_token_usage`), stuck-order payment-check fallback, eligible-refund auto-execution, human-request check for `create_support_ticket`, Hindi/Gujarati detection & localized fixed messages, and `"Is it resolved?"` removal when creating a ticket.
+- [`app/main.py`](app/main.py) — FastAPI Support API (port `8000`) with `X-User-Id` login, startup RAG preload via `lifespan`, `confidence` calculation (`high`/`medium`/`low`), `specialist` and `tokens`/`token_totals`, SQLite memory, `/approve` (owner or support only), `/conversations/{thread_id}`, support-only `/tickets` and `/tickets/{ticket_id}/reply` (delivering replies into the user's chat and resolving tickets), and JSONL turn logging (`logs/turns.jsonl`).
 - [`mock_api/main.py`](mock_api/main.py) — FastAPI Mock FoodChow Backend (port `8001`) serving all restaurant/outlet/order/payment/device/menu records and actions, plus `/test/fail` (`timeout`, `unavailable`, `invalid_json`, `invalid_response`, `conflict`) and `/test/reset`.
-- [`ui/streamlit_app.py`](ui/streamlit_app.py) — Streamlit UI calling port `8000` with a `180s` timeout and loading spinners: user picker (`U1`, `U2`, `U3`, `S1`), chat box, `New chat`, `Load thread`, `Refresh chat`, `Approve`/`Reject` (or `Send to FoodChow support` for `support_approval`), confidence label, wrapped Trace View (`wrap_lines=True`), and Support Tickets tab with customer reply & resolve controls.
+- [`ui/streamlit_app.py`](ui/streamlit_app.py) — Streamlit UI calling port `8000` with a `180s` timeout and loading spinners: user picker (`U1`, `U2`, `U3`, `S1`), chat box, `New chat`, `Load thread`, `Refresh chat`, `Approve`/`Reject` (or `Send to FoodChow support` for `support_approval`), specialist, confidence, and token totals display, wrapped Trace View (`wrap_lines=True`), and Support Tickets tab with customer reply & resolve controls.
 - [`scripts/demo.py`](scripts/demo.py) — Runs the 20-question retrieval test and 24 demo runs covering all 13 demo scenarios (`--offline` or live).
 - [`eval/scenarios.json`](eval/scenarios.json) & [`scripts/evaluate.py`](scripts/evaluate.py) — 18 test scenarios with expected category, article, tools, and escalation; prints `PASS`/`FAIL` and a total score (`--offline` or live).
-- [`tests/`](tests/) — 52 pytest tests using `FakeLLM`, `FakeEmbeddings`, `TestClient`, live `uvicorn` servers, and Streamlit `AppTest`.
+- [`tests/`](tests/) — 56 pytest tests using `FakeLLM`, `FakeEmbeddings`, `TestClient`, live `uvicorn` servers, and Streamlit `AppTest`.
 
 ---
 
@@ -114,21 +114,25 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    START((START)) --> classify["classify<br/>(Triage + search_kb)"]
-    classify -->|"category == 'account_security'"| escalate
+    START((START)) --> classify["classify (supervisor)<br/>(Triage + search_kb + route)"]
+    classify -->|"account_security / human request"| escalate
     classify -->|"says_fixed == true"| close["close<br/>('Glad it is resolved...')"]
     classify -->|"category == 'other'"| offtopic["offtopic<br/>('I can only help with FoodChow...')"]
-    classify -->|"normal issue"| agent["agent<br/>(LLM + KB >= MIN_SCORE + Tools)"]
-    agent -->|"has tool_calls"| tools["run_tools<br/>Pass 1: check_permission + interrupt<br/>Pass 2: run allowed tools"]
-    tools --> agent
-    agent -->|"no tool_calls"| escalate["escalate<br/>(save SQLite ticket if rule matched;<br/>remove 'Is it resolved?')"]
+    classify -->|"pos / kds / printer"| devices["devices specialist<br/>(13 tools)"]
+    classify -->|"online_ordering / menu"| ordering["ordering specialist<br/>(9 tools)"]
+    classify -->|"payment"| payments["payments specialist<br/>(12 tools)"]
+    classify -->|"setup / account"| account["account specialist<br/>(3 tools)"]
+    devices & ordering & payments & account -->|"has tool_calls"| tools["run_tools<br/>Pass 1: check_permission + interrupt<br/>Pass 2: run allowed tools"]
+    tools --> devices & ordering & payments & account
+    devices & ordering & payments & account -->|"no tool_calls"| escalate["escalate<br/>(save SQLite ticket if rule matched;<br/>remove 'Is it resolved?')"]
     escalate --> END((END))
     close --> END
     offtopic --> END
 ```
 
 How each turn works in code (`app/graph.py`):
-1. **Classify & Search:** `classify()` gets structured `Triage` fields from the LLM and calls `search_kb()`. `_is_charge_dispute()` ensures `payment_dispute` is `True` only when the user says a charge is wrong (such as charged twice or wrong amount)—never for refund requests or `"money deducted but order not confirmed"`.
+1. **Supervisor Classify & Route:** `classify()` gets structured `Triage` fields from the LLM, calls `search_kb()`, detects language (`en`/`hi`/`gu`), and picks one specialist (`devices`, `ordering`, `payments`, or `account`). `_is_charge_dispute()` ensures `payment_dispute` is `True` only when the user says a charge is wrong (such as charged twice or wrong amount)—never for refund requests or `"money deducted but order not confirmed"`.
+2. **Scoped Specialists & History Trimming:** Each specialist receives only its own tool subset (`SPECIALIST_TOOLS`) and a short domain prompt (`SPECIALIST_PROMPTS`). `trim_messages_at_user_boundary()` sends only recent messages (up to `MAX_HISTORY_MESSAGES = 8`) to the LLM and always cuts at a `HumanMessage` boundary so tool calls are never orphaned. Input and output tokens are logged per turn (`logs/turns.jsonl`) and totaled in the API and dashboard.
 2. **Collect Approvals First:** `run_tools()` runs in two passes. Pass 1 checks `check_permission()` and calls `interrupt(...)` for every tool that needs confirmation or support approval. Pass 2 runs only after all approvals arrive, so LangGraph re-entering the node never runs a tool twice or ignores a `"no"`.
 3. **Human-Only `create_support_ticket`:** In `run_tools()`, `_user_asked_for_human()` checks the last user message. If the user did not ask for a human, `create_support_ticket` is denied in code and no ticket is created.
 4. **Stuck / Pending Order Payment Check:** If `get_order` or `get_order_status` returns a pending, failed, not-synced, or stuck/unconfirmed order and `get_payment_status` was not called yet in that turn, `agent()` calls `get_payment_status` itself, logs it in `trace` and `permission_decisions`, and asks the LLM to compare order and payment statuses for the user.
@@ -175,9 +179,9 @@ How each turn works in code (`app/graph.py`):
 ### Support API (`app/main.py`, port `8000`)
 All endpoints except `/health` require header `X-User-Id` (`U1`, `U2`, `U3`, or `S1`).
 - `GET /health` -> `{"status": "ok"}`
-- `POST /chat` `{thread_id, message}` -> `{reply, status, confidence, approval, ticket_id, trace}` (`status`: `answered`, `needs_approval`, `resolved`, `escalated`; `confidence`: `high`, `medium`, `low`)
+- `POST /chat` `{thread_id, message}` -> `{reply, status, confidence, specialist, tokens, token_totals, approval, ticket_id, trace}` (`status`: `answered`, `needs_approval`, `resolved`, `escalated`; `confidence`: `high`, `medium`, `low`)
 - `POST /approve` `{conversation_user_id, thread_id, approved}` -> Resumes paused interrupt using the server-stored role of `X-User-Id` (rejects cross-restaurant non-support approvers with `403`)
-- `GET /conversations/{thread_id}?user_id=...` -> Saved messages, `category`, `confidence`, `tickets`, `pending_approval`, and `trace` (`S1` can pass `?user_id=...` for any user)
+- `GET /conversations/{thread_id}?user_id=...` -> Saved messages, `category`, `specialist`, `language`, `confidence`, `token_totals`, `tickets`, `pending_approval`, and `trace` (`S1` can pass `?user_id=...` for any user)
 - `GET /tickets` -> All SQLite tickets (`S1` support role only; `403` for others)
 - `GET /tickets/{ticket_id}` -> Single ticket by ID (`S1` support role only; `403` for others)
 - `POST /tickets/{ticket_id}/reply` `{message, resolve}` -> Saves support reply, marks ticket `resolved` if `resolve=true`, and appends the reply to the user's conversation (`S1` support role only; `403` for others)
@@ -224,13 +228,31 @@ All 13 scenarios from [AGENTS.md](AGENTS.md) are backed by records in `foodchow_
 
 ---
 
-## 7. Known Limitations & Future Improvements
+## 7. Multi-Agent Token Cost Comparison (Before vs. After)
+
+Measured directly against the repo prompts, tool schemas (`estimate_tokens` ≈ `chars/4`), and a 6-turn (24-message) tool-using conversation:
+
+| Setup | Prompt tokens | Tool schema tokens | Total per specialist call | Change |
+| --- | --- | --- | --- | --- |
+| **Before:** Single agent (all 20 tools) | `434` | `1724` (20 tools) | `2158` | — |
+| **After:** `devices` specialist | `193` | `1103` (13 tools) | `1296` | **`-39.9%`** |
+| **After:** `ordering` specialist | `177` | `848` (9 tools) | `1025` | **`-52.5%`** |
+| **After:** `payments` specialist | `208` | `1000` (12 tools) | `1208` | **`-44.0%`** |
+| **After:** `account` specialist | `174` | `318` (3 tools) | `492` | **`-77.2%`** |
+
+**History trimming (`trim_messages_at_user_boundary`, `MAX_HISTORY_MESSAGES = 8`):**
+- 6-turn conversation (`24` messages): **`480` tokens** (untrimmed) -> **`160` tokens** (`8` messages, cut at a user message boundary) = **`-66.7%`**.
+
+---
+
+## 8. Known Limitations & Future Improvements
 
 ### Known Limitations
-- **Tests and `--offline` scripts use fake models:** The 52 pytest tests, `scripts/demo.py --offline`, and `scripts/evaluate.py --offline` run with `FakeLLM` and `FakeEmbeddings`. Live Gemini/HF/Groq calls and downloading `paraphrase-multilingual-MiniLM-L12-v2` require internet access and API keys.
-- **Bonus step 9 is not built yet:** Supervisor/specialist routing with token-cost logging and history trimming (Step 9) is not implemented.
+- **Tests and `--offline` scripts use fake models:** The 56 pytest tests, `scripts/demo.py --offline`, and `scripts/evaluate.py --offline` run with `FakeLLM` and `FakeEmbeddings`. Live Gemini/HF/Groq calls and downloading `paraphrase-multilingual-MiniLM-L12-v2` require internet access and API keys.
+- **Fallback token estimation offline:** When an LLM provider omits `usage_metadata` / `response_metadata` (such as `FakeLLM` or structured `Triage` output), token counts use a `chars/4` estimate (`estimated: true`).
 - **Mock backend state is in memory:** `mock_api/main.py` stores restaurant/order/menu/device data in memory (reset via `POST /test/reset` or restart), while conversation history and tickets persist in SQLite (`foodchow.db`).
 - **Mock auth & keyword checks:** Login uses the `X-User-Id` header, and keyword guards target English plus key Hindi/Gujarati terms.
 
 ### Future Improvements
-- Split the agent into specialist sub-agents (`devices`, `ordering`, `payments`, `account`) with token logging and history trimming.
+- Move `mock_api/main.py` operational records into SQLite or Postgres and replace `X-User-Id` mock login with real session/JWT authentication.
+- Add `include_raw=True` / provider token callback tracking for `with_structured_output` calls when live LLMs are used.

@@ -18,7 +18,33 @@ import app.config as app_config
 from app.config import get_llm
 from app.permissions import check_permission
 from app.rag import DATA, get_min_score, search_kb
-from app.tools import TOOL_MAP, TOOLS, can_see, current_user, make_ticket
+from app.tools import (
+    TOOL_MAP,
+    TOOLS,
+    calculate_refund,
+    can_see,
+    check_refund_eligibility,
+    create_support_ticket,
+    current_user,
+    execute_refund,
+    get_kds_status,
+    get_last_successful_print,
+    get_menu_status,
+    get_order,
+    get_order_status,
+    get_outlet,
+    get_payment_status,
+    get_pos_status,
+    get_printer_status,
+    get_recent_orders,
+    get_restaurant,
+    make_ticket,
+    mark_item_sold_out,
+    publish_menu,
+    resend_order_to_kds,
+    retry_order_sync,
+    send_test_print,
+)
 
 
 class Triage(BaseModel):
@@ -59,15 +85,157 @@ class Triage(BaseModel):
 
 class State(MessagesState):
     category: str
+    specialist: str
     language: str
     says_fixed: bool
     articles: list
     trace: Annotated[list, operator.add]
     permission_decisions: Annotated[list, operator.add]
+    token_usage: Annotated[list, operator.add]
     failed_attempts: int
     weak_turns: int
     escalate_reason: str
     tickets: dict
+
+
+CATEGORY_TO_SPECIALIST = {
+    "pos": "devices",
+    "kds": "devices",
+    "printer": "devices",
+    "online_ordering": "ordering",
+    "menu": "ordering",
+    "payment": "payments",
+    "setup": "account",
+    "account": "account",
+}
+
+SPECIALIST_TOOLS = {
+    "devices": [
+        get_restaurant,
+        get_outlet,
+        get_printer_status,
+        get_last_successful_print,
+        get_kds_status,
+        get_pos_status,
+        get_order,
+        get_order_status,
+        get_recent_orders,
+        send_test_print,
+        retry_order_sync,
+        resend_order_to_kds,
+        create_support_ticket,
+    ],
+    "ordering": [
+        get_restaurant,
+        get_outlet,
+        get_menu_status,
+        get_order,
+        get_order_status,
+        get_recent_orders,
+        publish_menu,
+        mark_item_sold_out,
+        create_support_ticket,
+    ],
+    "payments": [
+        get_restaurant,
+        get_order,
+        get_order_status,
+        get_payment_status,
+        get_pos_status,
+        get_kds_status,
+        get_recent_orders,
+        retry_order_sync,
+        check_refund_eligibility,
+        calculate_refund,
+        execute_refund,
+        create_support_ticket,
+    ],
+    "account": [
+        get_restaurant,
+        get_outlet,
+        create_support_ticket,
+    ],
+}
+
+SPECIALIST_PROMPTS = {
+    "devices": (
+        "You are the FoodChow Devices specialist (POS, KDS, printers). "
+        "Check restaurant/outlet IDs first if unclear, then inspect device or order sync status before answering. "
+        "Never claim a test print, sync, or KDS resend succeeded unless the tool returned success."
+    ),
+    "ordering": (
+        "You are the FoodChow Ordering & Menu specialist (online ordering, menu items, stock, prices). "
+        "Check outlet and menu status before answering; use publish_menu or mark_item_sold_out when needed."
+    ),
+    "payments": (
+        "You are the FoodChow Payments & Refunds specialist. "
+        "If payment was deducted/successful but order is stuck/pending/not confirmed, check order, payment, POS, and KDS, compare them, and offer retry_order_sync. "
+        "For refunds: call check_refund_eligibility, calculate_refund, then execute_refund (system handles approval)."
+    ),
+    "account": (
+        "You are the FoodChow Setup & Account specialist (new outlet setup, printer setup, password reset, restaurant details). "
+        "Answer from the help articles and restaurant/outlet records."
+    ),
+}
+
+
+def trim_messages_at_user_boundary(messages: list, max_messages: int = 8) -> list:
+    """Keep only recent messages sent to the LLM, always cutting at a human message boundary."""
+    if len(messages) <= max_messages:
+        return list(messages)
+    cutoff = len(messages) - max_messages
+    human_indices = [i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"]
+    if not human_indices:
+        return list(messages[cutoff:])
+    candidates = [i for i in human_indices if i >= cutoff]
+    cut_idx = candidates[0] if candidates else human_indices[-1]
+    return list(messages[cut_idx:])
+
+
+def estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def _messages_char_text(messages) -> str:
+    parts = []
+    for m in messages:
+        if isinstance(m, tuple):
+            parts.append(str(m[1]))
+        else:
+            parts.append(str(getattr(m, "text", None) or getattr(m, "content", "")))
+            if getattr(m, "tool_calls", None):
+                parts.append(json.dumps(m.tool_calls))
+    return "\n".join(parts)
+
+
+def extract_token_usage(reply, sent_messages, extra_tools=None) -> dict:
+    """Read real provider usage_metadata/response_metadata when present; estimate otherwise."""
+    usage = getattr(reply, "usage_metadata", None)
+    if isinstance(usage, dict) and (usage.get("input_tokens") or usage.get("output_tokens")):
+        inp = int(usage.get("input_tokens", 0))
+        out = int(usage.get("output_tokens", 0))
+        tot = int(usage.get("total_tokens", inp + out))
+        return {"input_tokens": inp, "output_tokens": out, "total_tokens": tot, "estimated": False}
+
+    resp_meta = getattr(reply, "response_metadata", None) or {}
+    tok_meta = resp_meta.get("token_usage") or resp_meta.get("usage_metadata") or {}
+    if isinstance(tok_meta, dict) and (tok_meta.get("prompt_tokens") or tok_meta.get("completion_tokens")):
+        inp = int(tok_meta.get("prompt_tokens", 0))
+        out = int(tok_meta.get("completion_tokens", 0))
+        tot = int(tok_meta.get("total_tokens", inp + out))
+        return {"input_tokens": inp, "output_tokens": out, "total_tokens": tot, "estimated": False}
+
+    tool_schema_chars = sum(len(t.name) + len(t.description or "") for t in (extra_tools or []))
+    inp = estimate_tokens(_messages_char_text(sent_messages)) + (tool_schema_chars // 4)
+    out_text = (
+        reply.model_dump_json()
+        if hasattr(reply, "model_dump_json") and not hasattr(reply, "type")
+        else _messages_char_text([reply])
+    )
+    out = max(1, estimate_tokens(out_text))
+    return {"input_tokens": inp, "output_tokens": out, "total_tokens": inp + out, "estimated": True}
 
 
 def get_sqlite_checkpointer(db_path: Path | str | None = None) -> SqliteSaver:
@@ -279,7 +447,7 @@ def after_classify(state):
         return "close"
     if state["category"] == "other":
         return "offtopic"
-    return "agent"
+    return state.get("specialist") or CATEGORY_TO_SPECIALIST.get(state["category"], "devices")
 
 
 def offtopic(state):
@@ -309,7 +477,7 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
     min_score = min_score_fn or get_min_score
 
     def classify(state):
-        triage = resolve_llm().with_structured_output(Triage).invoke([
+        classify_messages = [
             (
                 "system",
                 "You classify support chats of FoodChow, a restaurant software company. Classify the LAST user message. "
@@ -318,10 +486,13 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
                 "A refund request or 'money deducted but order not confirmed' is NOT a payment_dispute (set payment_dispute=false).",
             ),
             ("human", transcript(state["messages"])),
-        ])
+        ]
+        triage = resolve_llm().with_structured_output(Triage).invoke(classify_messages)
+        classify_tokens = extract_token_usage(triage, classify_messages)
         category = triage.category
         if _user_asked_for_refund(state["messages"]) and category != "account_security":
             category = "payment"
+        specialist = CATEGORY_TO_SPECIALIST.get(category, "devices")
         lang = detect_language(
             _last_human_text(state["messages"]),
             model_lang=getattr(triage, "language", "en"),
@@ -343,41 +514,42 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
         found = ", ".join(f"{a['id']} ({a['score']:.2f})" for a in articles)
         out = {
             "category": category,
+            "specialist": specialist,
             "language": lang,
             "says_fixed": triage.says_fixed,
             "articles": articles,
             "failed_attempts": failed,
             "escalate_reason": reason,
-            "trace": [f"classify: {category} ({lang}) | search: {triage.search_query} | found: {found}"],
+            "token_usage": [classify_tokens],
+            "trace": [f"classify: {category} -> {specialist} ({lang}) | search: {triage.search_query} | found: {found}"],
         }
         if triage.says_fixed:
             out["weak_turns"] = 0
         return out
 
-    def agent(state, config):
+    def _run_specialist(specialist_name: str, state, config):
         user = current_user(config)
         threshold = min_score()
         good = [a for a in state["articles"] if a["score"] >= threshold]
         articles = "\n\n".join(f"[{a['id']}] {a['title']}\n{a['text']}" for a in good) or "No matching help article."
-        system = f"""You are the FoodChow restaurant support agent. Logged-in user: {user['name']} ({user['role']}).
+        domain_rules = SPECIALIST_PROMPTS[specialist_name]
+        domain_tools = SPECIALIST_TOOLS[specialist_name]
+        system = f"""{domain_rules}
+Logged-in user: {user['name']} ({user['role']}).
 Rules:
-- Use tools to investigate before you answer about an order, payment, printer, kitchen screen, POS or menu.
-- Use get_restaurant to learn outlet IDs. If you do not know which outlet or printer, ask one short question.
-- For "my previous order", use the chat history and get_recent_orders.
-- If an order is stuck, pending, or not confirmed (or if get_order/get_order_status shows status="pending" or sync_status="not_synced"), ALWAYS also call get_payment_status for that order, compare the payment status with the order status and sync status, and tell the user clearly.
-- If payment was deducted/successful but the order is not confirmed or pending, check order (get_order/get_order_status), payment (get_payment_status), POS (get_pos_status), and kitchen screen (get_kds_status), compare them, and offer or run retry_order_sync (system asks confirmation). Create a ticket only if that fails or the user says it is not fixed.
-- For a refund: check_refund_eligibility, calculate_refund, then execute_refund. Do not ask for approval in chat, the system does that.
-- Use only tool results and the help articles. If a tool returns error or not_found, say so. Never guess.
-- Never say an action was done unless the tool result says it succeeded.
+- Use only tool results and help articles. If a tool returns error or not_found, say so; never guess.
 - Call create_support_ticket only if the user asks for a human.
 - If help articles are weak and you need more details before calling a tool, ask one short follow-up question.
-- After giving a fix or steps (when NOT escalating), ask: "Is it resolved?" Never ask "Is it resolved?" if you are escalating or creating a ticket.
-- Reply in the user's language, short and clear. Mention the article ID you used.
+- After giving a fix or steps (when NOT escalating), ask: "Is it resolved?" Never ask "Is it resolved?" if escalating.
+- Reply in the user's language, short and clear. Mention the article ID used.
 
 Help articles:
 {articles}"""
-        bound = resolve_llm().bind_tools(TOOLS)
-        reply = bound.invoke([SystemMessage(content=system)] + state["messages"])
+        recent_messages = trim_messages_at_user_boundary(state["messages"], app_config.MAX_HISTORY_MESSAGES)
+        bound = resolve_llm().bind_tools(domain_tools)
+        sent_messages = [SystemMessage(content=system)] + recent_messages
+        reply = bound.invoke(sent_messages)
+        tokens_list = [extract_token_usage(reply, sent_messages, extra_tools=domain_tools)]
         extra_trace = []
         extra_permissions = []
         extra_reason = state.get("escalate_reason", "")
@@ -416,9 +588,11 @@ Help articles:
                         f"get_payment_status result: {pay_text}\n"
                         f"Compare this payment status with order {missing_oid}'s order/sync status and explain the comparison clearly to the user."
                     )
-                    reply = bound.invoke([SystemMessage(content=system + payment_note)] + state["messages"])
+                    followup_messages = [SystemMessage(content=system + payment_note)] + recent_messages
+                    reply = bound.invoke(followup_messages)
+                    tokens_list.append(extract_token_usage(reply, followup_messages, extra_tools=domain_tools))
 
-        out = {"messages": [reply]}
+        out = {"messages": [reply], "token_usage": tokens_list}
         if extra_trace:
             out["trace"] = extra_trace
         if extra_permissions:
@@ -531,21 +705,37 @@ Help articles:
             "trace": [f"escalated: {reason} -> {tickets[reason]}"],
         }
 
+    def _make_specialist_node(spec_name: str):
+        def _specialist_node(state, config):
+            return _run_specialist(spec_name, state, config)
+
+        return _specialist_node
+
     builder = StateGraph(State)
     builder.add_node("classify", classify)
-    builder.add_node("agent", agent)
+    for spec_name in ("devices", "ordering", "payments", "account"):
+        builder.add_node(spec_name, _make_specialist_node(spec_name))
     builder.add_node("tools", run_tools)
     builder.add_node("escalate", escalate)
     builder.add_node("offtopic", offtopic)
     builder.add_node("close", close)
     builder.add_edge(START, "classify")
-    builder.add_conditional_edges("classify", after_classify, ["agent", "escalate", "offtopic", "close"])
     builder.add_conditional_edges(
-        "agent",
-        lambda s: "tools" if s["messages"][-1].tool_calls else "escalate",
-        ["tools", "escalate"],
+        "classify",
+        after_classify,
+        ["devices", "ordering", "payments", "account", "escalate", "offtopic", "close"],
     )
-    builder.add_edge("tools", "agent")
+    for spec_name in ("devices", "ordering", "payments", "account"):
+        builder.add_conditional_edges(
+            spec_name,
+            lambda s: "tools" if s["messages"][-1].tool_calls else "escalate",
+            ["tools", "escalate"],
+        )
+    builder.add_conditional_edges(
+        "tools",
+        lambda s: s.get("specialist", "devices"),
+        ["devices", "ordering", "payments", "account"],
+    )
     builder.add_edge("escalate", END)
     builder.add_edge("offtopic", END)
     builder.add_edge("close", END)

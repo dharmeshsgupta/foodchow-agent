@@ -25,6 +25,7 @@ RETRY_BASE_DELAY = float(os.getenv("FOODCHOW_RETRY_DELAY", "0.05"))
 MOCK_API_URL = os.getenv("FOODCHOW_MOCK_API_URL", "http://127.0.0.1:8001")
 MOCK_API_TIMEOUT = float(os.getenv("FOODCHOW_MOCK_API_TIMEOUT", "2.0"))
 MOCK_API_TIMEOUT_DELAY = float(os.getenv("FOODCHOW_MOCK_API_TIMEOUT_DELAY", "5.0"))
+MAX_HISTORY_MESSAGES = int(os.getenv("FOODCHOW_MAX_HISTORY_MESSAGES", "8"))
 
 FORCE_BACKUP = False  # set True to test the backup (Gemini is skipped)
 

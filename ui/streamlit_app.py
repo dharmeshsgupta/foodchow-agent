@@ -181,6 +181,9 @@ def _init_state():
         "trace": [],
         "last_status": None,
         "last_confidence": None,
+        "last_specialist": None,
+        "last_tokens": None,
+        "token_totals": None,
         "pending_approval": None,
         "approval_owner_id": None,
         "last_ticket_id": None,
@@ -196,6 +199,9 @@ def _reset_chat_state():
     st.session_state["trace"] = []
     st.session_state["last_status"] = None
     st.session_state["last_confidence"] = None
+    st.session_state["last_specialist"] = None
+    st.session_state["last_tokens"] = None
+    st.session_state["token_totals"] = None
     st.session_state["pending_approval"] = None
     st.session_state["approval_owner_id"] = None
     st.session_state["last_ticket_id"] = None
@@ -216,6 +222,9 @@ def _on_user_change():
 def _apply_turn_result(res: dict, owner_id: str):
     st.session_state["last_status"] = res.get("status")
     st.session_state["last_confidence"] = res.get("confidence")
+    st.session_state["last_specialist"] = res.get("specialist")
+    st.session_state["last_tokens"] = res.get("tokens")
+    st.session_state["token_totals"] = res.get("token_totals")
     st.session_state["pending_approval"] = res.get("approval")
     st.session_state["approval_owner_id"] = owner_id if res.get("approval") else None
     if res.get("ticket_id"):
@@ -281,6 +290,8 @@ def main():
                 ]
                 st.session_state["trace"] = conv.get("trace", [])
                 st.session_state["last_confidence"] = conv.get("confidence")
+                st.session_state["last_specialist"] = conv.get("specialist")
+                st.session_state["token_totals"] = conv.get("token_totals")
                 st.session_state["pending_approval"] = conv.get("pending_approval")
                 st.session_state["approval_owner_id"] = conv.get("user_id") if conv.get("pending_approval") else None
                 st.rerun()
@@ -295,14 +306,21 @@ def main():
         with chat_col:
             header_col, refresh_col = st.columns([4, 1])
             with header_col:
-                if st.session_state["last_status"] or st.session_state["last_confidence"]:
+                if st.session_state["last_status"] or st.session_state["last_confidence"] or st.session_state["token_totals"]:
                     parts = []
                     if st.session_state["last_status"]:
                         parts.append(f"Status: `{st.session_state['last_status']}`")
+                    if st.session_state["last_specialist"]:
+                        parts.append(f"Specialist: `{st.session_state['last_specialist']}`")
                     if st.session_state["last_confidence"]:
                         parts.append(f"Confidence: `{st.session_state['last_confidence']}`")
                     if st.session_state["last_ticket_id"]:
                         parts.append(f"Ticket: `{st.session_state['last_ticket_id']}`")
+                    if st.session_state["token_totals"]:
+                        tot = st.session_state["token_totals"]
+                        parts.append(
+                            f"Tokens: `in {tot.get('input_tokens', 0)} / out {tot.get('output_tokens', 0)} / total {tot.get('total_tokens', 0)}`"
+                        )
                     st.caption(" | ".join(parts))
             if refresh_col.button("Refresh chat", use_container_width=True):
                 try:
@@ -319,6 +337,8 @@ def main():
                     ]
                     st.session_state["trace"] = conv.get("trace", [])
                     st.session_state["last_confidence"] = conv.get("confidence")
+                    st.session_state["last_specialist"] = conv.get("specialist")
+                    st.session_state["token_totals"] = conv.get("token_totals")
                     st.session_state["pending_approval"] = conv.get("pending_approval")
                     st.session_state["approval_owner_id"] = conv.get("user_id") if conv.get("pending_approval") else None
                     st.rerun()
