@@ -112,7 +112,8 @@ def test_2_verify_calls_matching_read_tool_and_only_says_verified_if_changed(mon
 
     def menu_agent(messages):
         if any(m.type == "tool" and m.name == "publish_menu" for m in messages):
-            return AIMessage(content="Menu publish could not be confirmed.")
+            # Even if the model tries to say "verified", code must remove/replace it when verification failed
+            return AIMessage(content="Menu publish is verified.")
         return AIMessage(content="", tool_calls=[{"name": "publish_menu", "args": {"outlet_id": "O1"}, "id": "m1"}])
 
     gm = build_graph(llm_client=_FakeLLM("menu", menu_agent), checkpointer=InMemorySaver(), search_fn=_fake_search, min_score_fn=lambda: 0.35)
@@ -123,6 +124,7 @@ def test_2_verify_calls_matching_read_tool_and_only_says_verified_if_changed(mon
     assert len(verify_lines) == 1
     assert verify_lines[0].endswith("-> failed")
     assert "verified" not in verify_lines[0]
+    assert "verified" not in res_m["messages"][-1].text.lower()
     tool_m = next(m for m in res_m["messages"] if m.type == "tool" and m.name == "publish_menu")
     assert json.loads(tool_m.content)["verification"] == "failed"
 

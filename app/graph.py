@@ -524,6 +524,34 @@ def _strip_resolved_question(text: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
+def _turn_has_failed_verification(messages) -> bool:
+    human_indices = [i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"]
+    start = human_indices[-1] + 1 if human_indices else 0
+    for m in messages[start:]:
+        if getattr(m, "type", None) != "tool":
+            continue
+        try:
+            payload = json.loads(m.content) if isinstance(m.content, str) else {}
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict) and payload.get("verification") == "failed":
+            return True
+    return False
+
+
+def _sanitize_unverified_claim(reply):
+    text = str(getattr(reply, "text", "") or "")
+    if not re.search(r"\bverified\b", text, flags=re.IGNORECASE):
+        return reply
+    cleaned = re.sub(r"\bverified\b", "unconfirmed", text, flags=re.IGNORECASE)
+    return AIMessage(
+        content=cleaned,
+        id=getattr(reply, "id", None),
+        usage_metadata=getattr(reply, "usage_metadata", None),
+        response_metadata=getattr(reply, "response_metadata", None) or {},
+    )
+
+
 def transcript(messages, limit=10):
     lines = [
         f"{'User' if m.type == 'human' else 'Assistant'}: {m.text}"
@@ -688,7 +716,9 @@ Help articles:
 
         if getattr(reply, "tool_calls", None) and _count_turn_tool_rounds(state["messages"]) == 0:
             plan_steps = _build_turn_plan(specialist_name, reply, reply.tool_calls)
-            extra_trace.append("plan: " + " | ".join(plan_steps[:4]))
+            extra_trace.insert(0, "plan: " + " | ".join(plan_steps[:4]))
+        elif not getattr(reply, "tool_calls", None) and _turn_has_failed_verification(state["messages"]):
+            reply = _sanitize_unverified_claim(reply)
 
         out = {"messages": [reply], "token_usage": tokens_list}
         if extra_trace:
