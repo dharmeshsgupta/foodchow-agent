@@ -465,10 +465,15 @@ def main():
                     raw_thread = detail.get("thread_id") or ""
                     owner_prefix = f"{detail.get('user')}-"
                     short_thread = raw_thread[len(owner_prefix):] if raw_thread.startswith(owner_prefix) else raw_thread
+                    resolved_note = (
+                        f" | **Resolved by:** `{detail.get('resolved_by')}`"
+                        if detail.get("resolved_by")
+                        else ""
+                    )
                     st.write(
                         f"**Status:** `{detail.get('status')}` | **Priority:** `{detail.get('priority')}` | "
                         f"**User:** `{detail.get('user')}` | **Restaurant:** `{detail.get('restaurant_id')}` | "
-                        f"**Thread ID:** `{short_thread or 'n/a'}` | **Created:** `{detail.get('created_at')}`"
+                        f"**Thread ID:** `{short_thread or 'n/a'}` | **Created:** `{detail.get('created_at')}`{resolved_note}"
                     )
                     st.markdown("**Customer issue:**")
                     st.write(detail.get("issue"))

@@ -218,11 +218,19 @@ def test_hindi_and_gujarati_fixed_messages_and_agent_flow(tmp_path):
         r_gu = client.post("/chat", headers={"X-User-Id": "U2"}, json={"thread_id": "gb", "message": "મારું પ્રિન્ટર કામ કરતું નથી"})
         assert r_gu.json()["reply"] == BUSY_MESSAGES["gu"]
 
-    # Localized waiting-approval message
+    # Localized waiting-approval message + /approve busy fallback
+    call_count = {"n": 0}
+
+    def wait_or_fail_agent(m):
+        call_count["n"] += 1
+        if m[-1].type == "tool":
+            raise SafeLLM([("Gemini", FailingModel())]).invoke(m)
+        return AIMessage(content="", tool_calls=[{"name": "execute_refund", "args": {"order_id": "1025"}, "id": f"w{call_count['n']}"}])
+
     wait_api = create_app(
         llm_client=FakeLLM(
             lambda m: Triage(category="payment", search_query="refund", says_not_fixed=False, says_fixed=False, payment_dispute=False),
-            lambda m: AIMessage(content="", tool_calls=[{"name": "execute_refund", "args": {"order_id": "1025"}, "id": "w1"}]),
+            wait_or_fail_agent,
         ),
         db_path=tmp_path / "lang_wait.db",
         log_path=tmp_path / "lang_wait.jsonl",
@@ -233,4 +241,16 @@ def test_hindi_and_gujarati_fixed_messages_and_agent_flow(tmp_path):
         client.post("/chat", headers={"X-User-Id": "U2"}, json={"thread_id": "hw", "message": "ऑर्डर 1025 का रिफंड करें"})
         r_wait = client.post("/chat", headers={"X-User-Id": "U2"}, json={"thread_id": "hw", "message": "क्या हुआ?"})
         assert r_wait.json()["reply"] == APPROVAL_WAIT_MESSAGES["hi"]
+
+        gu_wait = client.post("/chat", headers={"X-User-Id": "U2"}, json={"thread_id": "gw", "message": "ઓર્ડર 1025 નો રિફંડ કરો"})
+        assert gu_wait.json()["status"] == "needs_approval"
+        r_gu_wait = client.post("/chat", headers={"X-User-Id": "U2"}, json={"thread_id": "gw", "message": "શું થયું?"})
+        assert r_gu_wait.json()["reply"] == APPROVAL_WAIT_MESSAGES["gu"]
+
+        r_approve_busy = client.post(
+            "/approve",
+            headers={"X-User-Id": "U2"},
+            json={"conversation_user_id": "U2", "thread_id": "hw", "approved": True},
+        )
+        assert r_approve_busy.json()["reply"] == BUSY_MESSAGES["hi"]
 

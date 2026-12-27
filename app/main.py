@@ -328,8 +328,9 @@ def create_app(
                 config,
             )
         except AllModelsFailedError:
+            lang = prev.get("language", "en")
             return ChatResponse(
-                reply="The assistant is busy, please try again in a minute",
+                reply=BUSY_MESSAGES.get(lang, BUSY_MESSAGES["en"]),
                 status="answered",
                 confidence=compute_confidence(prev.get("articles"), resolve_min_score()),
                 token_totals=_sum_tokens(prev.get("token_usage", [])),
