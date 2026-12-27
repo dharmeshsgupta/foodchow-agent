@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableLambda
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 from streamlit.testing.v1 import AppTest
 
 import app.config as app_config
@@ -110,18 +111,37 @@ def test_specialist_still_enforces_permission_checks():
     assert len(list_tickets()) == 1
     assert list_tickets()[0]["reason"] == "refund needs approval"
 
-    # U2 routed to ordering specialist -> publish_menu still pauses on confirm interrupt
+    # U2 routed to ordering specialist -> publish_menu pauses on confirm interrupt, then resumes on approve
     llm_u2 = _RecordingLLM(
         category="menu",
+        reply_text="Menu published and verified.",
         tool_calls=[{"name": "publish_menu", "args": {"outlet_id": "O1"}, "id": "o_u2"}],
     )
     g2 = build_graph(llm_client=llm_u2, checkpointer=InMemorySaver(), search_fn=_fake_search, min_score_fn=lambda: 0.35)
-    res2 = g2.invoke(
-        {"messages": [("user", "Publish menu for O1")]},
-        {"configurable": {"thread_id": "U2-spec", "user": {"id": "U2", **DATA["users"]["U2"]}}},
-    )
+    cfg2 = {"configurable": {"thread_id": "U2-spec", "user": {"id": "U2", **DATA["users"]["U2"]}}}
+    res2 = g2.invoke({"messages": [("user", "Publish menu for O1")]}, cfg2)
     assert "__interrupt__" in res2
     assert res2["__interrupt__"][0].value["tool"] == "publish_menu"
+
+    res2_done = g2.invoke(Command(resume={"approved": True, "role": "manager"}), cfg2)
+    assert "__interrupt__" not in res2_done
+    assert res2_done["specialist"] == "ordering"
+    assert DATA["menus"]["O1"]["unpublished_changes"] is False
+
+    # U2 routed to devices specialist for O2 POS outage -> urgent escalation rule still fires
+    llm_pos = _RecordingLLM(
+        category="pos",
+        reply_text="All Vesu POS terminals are offline.",
+        tool_calls=[{"name": "get_pos_status", "args": {"outlet_id": "O2"}, "id": "d_u2"}],
+    )
+    g3 = build_graph(llm_client=llm_pos, checkpointer=InMemorySaver(), search_fn=_fake_search, min_score_fn=lambda: 0.35)
+    res3 = g3.invoke(
+        {"messages": [("user", "All POS offline at Vesu")]},
+        {"configurable": {"thread_id": "U2-pos-spec", "user": {"id": "U2", **DATA["users"]["U2"]}}},
+    )
+    assert res3["specialist"] == "devices"
+    tickets = list_tickets()
+    assert any(t["reason"] == "critical POS outage" and t["priority"] == "urgent" for t in tickets)
 
 
 def test_trim_messages_at_user_boundary_never_cuts_mid_turn(monkeypatch):
