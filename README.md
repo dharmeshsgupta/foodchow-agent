@@ -55,10 +55,16 @@ cd C:\Projects\FoodChow\foodchow-agent
 .\.venv\Scripts\streamlit.exe run ui/streamlit_app.py
 ```
 
-### Run automated tests & evaluation
+### Run automated tests, demo, & evaluation
 ```powershell
 cd C:\Projects\FoodChow\foodchow-agent
 .\.venv\Scripts\pytest.exe -v
+
+# Run all 13 demo scenarios + retrieval test (offline deterministic mode, no API quota)
+.\.venv\Scripts\python.exe scripts/demo.py --offline
+
+# Run all 13 demo scenarios + retrieval test against live LLM + embeddings (needs API keys & network)
+.\.venv\Scripts\python.exe scripts/demo.py
 
 # Scenario evaluation (offline deterministic check, no API quota)
 .\.venv\Scripts\python.exe scripts/evaluate.py --offline
@@ -96,7 +102,8 @@ flowchart LR
 - [`mock_api/main.py`](mock_api/main.py) — FastAPI Mock FoodChow Backend on port `8001` with `/test/fail` (`timeout`, `unavailable`, `invalid_json`, `invalid_response`, `conflict`) and `/test/reset`.
 - [`ui/streamlit_app.py`](ui/streamlit_app.py) — Streamlit UI calling port `8000` (`180s` timeout, loading spinners) with user picker, chat, `Confidence` display, Approve/Reject buttons, line-wrapped Trace View, and Support Tickets tab.
 - [`eval/scenarios.json`](eval/scenarios.json) & [`scripts/evaluate.py`](scripts/evaluate.py) — 18 end-to-end scenarios with expected category, KB article, tools, and escalation; prints `PASS`/`FAIL` per scenario and total score (`--offline` mode uses fake LLM/embeddings, default mode uses live LLM/RAG).
-- [`tests/`](tests/) — 38 pytest tests using `FakeLLM`, `FakeEmbeddings`, `TestClient`, live `uvicorn` HTTP servers, and Streamlit `AppTest`.
+- [`scripts/demo.py`](scripts/demo.py) — Runs the 20-question retrieval benchmark and all 13 demo scenarios (24 runs covering every sub-case), printing retrieved article IDs, tool calls, tickets, and final replies (`--offline` or live LLM/RAG, optional `--live-mock-api`).
+- [`tests/`](tests/) — 39 pytest tests using `FakeLLM`, `FakeEmbeddings`, `TestClient`, live `uvicorn` HTTP servers, and Streamlit `AppTest`.
 
 ---
 
@@ -195,7 +202,7 @@ The sample dataset in [`foodchow_mock_data/`](foodchow_mock_data/README.md) is c
 
 ## 6. Demo Scenarios
 
-All 13 scenarios from [AGENTS.md](AGENTS.md) map to records in `foodchow_mock_data/` and can be tested through the Streamlit dashboard or Support API (`/chat`, `/approve`, and `mock_api` `/test/fail`):
+All 13 scenarios from [AGENTS.md](AGENTS.md) map to records in `foodchow_mock_data/` and can be run via `.\.venv\Scripts\python.exe scripts/demo.py` (or `--offline`), or tested through the Streamlit dashboard and Support API (`/chat`, `/approve`, and `mock_api` `/test/fail`):
 
 1. **Printer not working:** `"My printer isn't working"` (`U2` -> asks outlet -> `P1` at `O1` is `offline`, last print `19:42`; `send_test_print` fails).
 2. **Order stuck + follow-up memory:** `"Order #1024 is stuck"`, then `"What about my previous order?"` (`1024` vs `1023` via chat history + `get_recent_orders`).
@@ -216,13 +223,12 @@ All 13 scenarios from [AGENTS.md](AGENTS.md) map to records in `foodchow_mock_da
 ## 7. Known Limitations & Future Improvements
 
 ### Known Limitations
-- **Automated tests & offline evaluation use fake LLM/embeddings:** The 38 pytest tests and `scripts/evaluate.py --offline` verify graph logic, permissions, HTTP failure modes, SQLite persistence, and Streamlit UI using `FakeLLM` and `FakeEmbeddings`. Live LLM calls (Gemini / Hugging Face / Groq) and downloading `paraphrase-multilingual-MiniLM-L12-v2` require network access and valid API keys.
-- **Not yet implemented from later build steps:** `scripts/demo.py` (Step 5) and bonus steps 8–9 (support reply-to-chat UI & Hindi/Gujarati fixed messages, supervisor multi-agent routing & token-cost tracking) are not built yet.
+- **Automated tests, offline demo, & offline evaluation use fake LLM/embeddings:** The 39 pytest tests, `scripts/demo.py --offline`, and `scripts/evaluate.py --offline` verify graph logic, permissions, HTTP failure modes, SQLite persistence, and Streamlit UI using `FakeLLM` and `FakeEmbeddings`. Live LLM calls (Gemini / Hugging Face / Groq) and downloading `paraphrase-multilingual-MiniLM-L12-v2` require network access and valid API keys.
+- **Not yet implemented from bonus steps 8–9:** Support reply-to-chat UI & Hindi/Gujarati fixed messages (Step 8), and supervisor multi-agent routing & token-cost tracking (Step 9) are not built yet.
 - **In-memory mock operational records:** `mock_api/main.py` holds restaurant/order/menu/device state in memory (reset via `POST /test/reset` or restart), while conversation checkpoints and tickets persist in SQLite (`foodchow.db`).
 - **Mock authentication & English-centric guards:** Auth relies on the `X-User-Id` header rather than real passwords/tokens, and `_is_charge_dispute` / `_user_asked_for_human` keyword guards currently target English phrases.
 
 ### Future Improvements
-- Implement `scripts/demo.py` to run all 13 demo scenarios and the 20-question retrieval benchmark interactively.
 - Add support-to-user reply delivery in the ticket view and localize fixed messages (off-topic, escalation notes) for Hindi and Gujarati.
 - Split the agent into domain specialists (`devices`, `ordering`, `payments`, `account`) with token logging and history trimming.
 
