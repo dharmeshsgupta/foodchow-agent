@@ -1,7 +1,19 @@
 import copy
+import os
+
+# Disable LangSmith tracing in tests before app.config loads .env.
+for _trace_var in (
+    "LANGSMITH_TRACING",
+    "LANGSMITH_TRACING_V2",
+    "LANGCHAIN_TRACING",
+    "LANGCHAIN_TRACING_V2",
+):
+    os.environ[_trace_var] = "false"
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from langsmith import utils as langsmith_utils
 
 import app.config as app_config
 import mock_api.main as mock_api_main
@@ -20,6 +32,14 @@ class _TimeoutAwareTestClient(TestClient):
 
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
+    for var in (
+        "LANGSMITH_TRACING",
+        "LANGSMITH_TRACING_V2",
+        "LANGCHAIN_TRACING",
+        "LANGCHAIN_TRACING_V2",
+    ):
+        monkeypatch.setenv(var, "false")
+    langsmith_utils.get_env_var.cache_clear()
     saved_data = copy.deepcopy(DATA)
     saved_fail = FAIL["mode"]
     monkeypatch.setattr(app_config, "TICKET_DB_PATH", tmp_path / "test_tickets.db")

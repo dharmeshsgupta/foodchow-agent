@@ -106,7 +106,7 @@ flowchart LR
 - [`ui/streamlit_app.py`](ui/streamlit_app.py) — Streamlit UI calling port `8000` with a `180s` timeout and loading spinners: user picker (`U1`, `U2`, `U3`, `S1`), chat box, `New chat`, `Load thread`, `Refresh chat`, `Approve`/`Reject` (or `Send to FoodChow support` for `support_approval`), specialist, confidence, and token totals display, wrapped Trace View (`wrap_lines=True`), and Support Tickets tab with customer reply & resolve controls.
 - [`scripts/demo.py`](scripts/demo.py) — Runs the 20-question retrieval test and 24 demo runs covering all 13 demo scenarios (`--offline` or live).
 - [`eval/scenarios.json`](eval/scenarios.json) & [`scripts/evaluate.py`](scripts/evaluate.py) — 18 test scenarios with expected category, article, tools, and escalation; prints `PASS`/`FAIL` and a total score (`--offline` or live).
-- [`tests/`](tests/) — 60 pytest tests using `FakeLLM`, `FakeEmbeddings`, `TestClient`, live `uvicorn` servers, and Streamlit `AppTest`.
+- [`tests/`](tests/) — 61 pytest tests using `FakeLLM`, `FakeEmbeddings`, `TestClient`, live `uvicorn` servers, and Streamlit `AppTest`.
 
 ---
 
@@ -248,10 +248,23 @@ Measured directly against the repo prompts, tool schemas (`estimate_tokens` ≈ 
 
 ---
 
-## 8. Known Limitations & Future Improvements
+## 8. LangSmith Tracing
+
+- **Local turn logs:** Every `/chat` and `/approve` turn writes a one-line JSON summary (tokens, tool calls, confidence, ticket ID, and `trace` steps) to `logs/turns.jsonl`.
+- **Optional LangSmith tracing:** Add these settings to your local `.env` file (`.env` is in `.gitignore`; never commit `.env` or any API key):
+  ```env
+  LANGSMITH_TRACING=true
+  LANGSMITH_API_KEY=your-langsmith-api-key
+  LANGSMITH_PROJECT=foodchow-agent
+  ```
+- **Off in tests:** [`tests/conftest.py`](tests/conftest.py) forces `LANGSMITH_TRACING=false`, `LANGSMITH_TRACING_V2=false`, `LANGCHAIN_TRACING=false`, and `LANGCHAIN_TRACING_V2=false` before importing `app.config` and clears LangSmith's cached env lookup per test, so `pytest` runs do not send traces to LangSmith.
+
+---
+
+## 9. Known Limitations & Future Improvements
 
 ### Known Limitations
-- **Tests and `--offline` scripts use fake models:** The 60 pytest tests, `scripts/demo.py --offline`, and `scripts/evaluate.py --offline` run with `FakeLLM` and `FakeEmbeddings`. Live Gemini/HF/Groq calls and downloading `paraphrase-multilingual-MiniLM-L12-v2` require internet access and API keys.
+- **Tests and `--offline` scripts use fake models:** The 61 pytest tests, `scripts/demo.py --offline`, and `scripts/evaluate.py --offline` run with `FakeLLM` and `FakeEmbeddings`. Live Gemini/HF/Groq calls and downloading `paraphrase-multilingual-MiniLM-L12-v2` require internet access and API keys.
 - **Fallback token estimation offline:** When an LLM provider omits `usage_metadata` / `response_metadata` (such as `FakeLLM` or structured `Triage` output), token counts use a `chars/4` estimate (`estimated: true`).
 - **Mock backend state is in memory:** `mock_api/main.py` stores restaurant/order/menu/device data in memory (reset via `POST /test/reset` or restart), while conversation history and tickets persist in SQLite (`foodchow.db`).
 - **Mock auth & keyword checks:** Login uses the `X-User-Id` header, and keyword guards target English plus key Hindi/Gujarati terms.
