@@ -1,0 +1,28 @@
+{
+  "O1": [
+    {
+      "id": "T1",
+      "status": "online"
+    },
+    {
+      "id": "T2",
+      "status": "online"
+    }
+  ],
+  "O2": [
+    {
+      "id": "T3",
+      "status": "offline"
+    },
+    {
+      "id": "T4",
+      "status": "offline"
+    }
+  ],
+  "O3": [
+    {
+      "id": "T5",
+      "status": "online"
+    }
+  ]
+}

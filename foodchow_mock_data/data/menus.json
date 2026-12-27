@@ -1,0 +1,52 @@
+{
+  "O1": {
+    "unpublished_changes": true,
+    "items": [
+      {
+        "name": "Paneer Tikka",
+        "pos_price": 240,
+        "online_price": 240,
+        "stock": "sold_out",
+        "online_available": true
+      },
+      {
+        "name": "Masala Dosa",
+        "pos_price": 140,
+        "online_price": 120,
+        "stock": "in_stock",
+        "online_available": true
+      },
+      {
+        "name": "Veg Biryani",
+        "pos_price": 220,
+        "online_price": 220,
+        "stock": "in_stock",
+        "online_available": true
+      }
+    ]
+  },
+  "O2": {
+    "unpublished_changes": false,
+    "items": [
+      {
+        "name": "Masala Dosa",
+        "pos_price": 140,
+        "online_price": 140,
+        "stock": "in_stock",
+        "online_available": true
+      }
+    ]
+  },
+  "O3": {
+    "unpublished_changes": false,
+    "items": [
+      {
+        "name": "Fish Curry",
+        "pos_price": 320,
+        "online_price": 320,
+        "stock": "in_stock",
+        "online_available": true
+      }
+    ]
+  }
+}

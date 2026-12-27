@@ -1,0 +1,17 @@
+{
+  "O1": {
+    "restaurant_id": "R1",
+    "name": "Adajan",
+    "online_ordering_enabled": true
+  },
+  "O2": {
+    "restaurant_id": "R1",
+    "name": "Vesu",
+    "online_ordering_enabled": false
+  },
+  "O3": {
+    "restaurant_id": "R2",
+    "name": "Navrangpura",
+    "online_ordering_enabled": true
+  }
+}

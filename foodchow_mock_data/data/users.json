@@ -1,0 +1,26 @@
+{
+  "U1": {
+    "name": "Ravi",
+    "role": "staff",
+    "restaurant_id": "R1",
+    "email": "ravi@example.com"
+  },
+  "U2": {
+    "name": "Priya",
+    "role": "manager",
+    "restaurant_id": "R1",
+    "email": "priya@example.com"
+  },
+  "U3": {
+    "name": "Amit",
+    "role": "manager",
+    "restaurant_id": "R2",
+    "email": "amit@example.com"
+  },
+  "S1": {
+    "name": "Neha",
+    "role": "support",
+    "restaurant_id": null,
+    "email": "neha@example.com"
+  }
+}

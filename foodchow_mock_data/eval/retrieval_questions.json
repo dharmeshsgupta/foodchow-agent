@@ -1,0 +1,82 @@
+[
+  {
+    "question": "Bills from my counter are not showing in the dashboard",
+    "expected_id": "KB-POS-01"
+  },
+  {
+    "question": "The tax on this bill looks too high",
+    "expected_id": "KB-POS-02"
+  },
+  {
+    "question": "Our billing machines have no connection at all",
+    "expected_id": "KB-POS-03"
+  },
+  {
+    "question": "Nothing comes out of the kitchen printer",
+    "expected_id": "KB-PRN-01"
+  },
+  {
+    "question": "We bought a new printer, how do I connect it?",
+    "expected_id": "KB-PRN-02"
+  },
+  {
+    "question": "The chef cannot see the order on his screen",
+    "expected_id": "KB-KDS-01"
+  },
+  {
+    "question": "App orders never reach the kitchen",
+    "expected_id": "KB-KDS-02"
+  },
+  {
+    "question": "People say they can't order from our website",
+    "expected_id": "KB-ONL-01"
+  },
+  {
+    "question": "I changed the price but the app shows the old one",
+    "expected_id": "KB-MNU-01"
+  },
+  {
+    "question": "We ran out of paneer but customers can still order it",
+    "expected_id": "KB-MNU-02"
+  },
+  {
+    "question": "How can I add a new dish?",
+    "expected_id": "KB-MNU-03"
+  },
+  {
+    "question": "Money got cut from my account but the order is not confirmed",
+    "expected_id": "KB-PAY-01"
+  },
+  {
+    "question": "I paid but the order says failed",
+    "expected_id": "KB-PAY-02"
+  },
+  {
+    "question": "We are opening a second branch",
+    "expected_id": "KB-SET-01"
+  },
+  {
+    "question": "I forgot my login password",
+    "expected_id": "KB-ACC-01"
+  },
+  {
+    "question": "We need to change our restaurant phone number",
+    "expected_id": "KB-ACC-02"
+  },
+  {
+    "question": "I want my money back",
+    "expected_id": "KB-PAY-03"
+  },
+  {
+    "question": "Someone I don't know logged into our account",
+    "expected_id": "KB-ACC-03"
+  },
+  {
+    "question": "Who will win the cricket match today?",
+    "expected_id": null
+  },
+  {
+    "question": "Write me a poem about the sea",
+    "expected_id": null
+  }
+]

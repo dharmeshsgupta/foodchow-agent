@@ -1,0 +1,65 @@
+{
+  "1019": {
+    "status": "success",
+    "method": "Cash",
+    "amount": 420,
+    "transaction_id": "CASH-1019",
+    "refunded": false
+  },
+  "1023": {
+    "status": "success",
+    "method": "UPI",
+    "amount": 640.5,
+    "transaction_id": "UPI-88231023",
+    "refunded": false
+  },
+  "1024": {
+    "status": "success",
+    "method": "UPI",
+    "amount": 780,
+    "transaction_id": "UPI-88231024",
+    "refunded": false
+  },
+  "1025": {
+    "status": "success",
+    "method": "Razorpay",
+    "amount": 350,
+    "transaction_id": "RZP-1025",
+    "refunded": false
+  },
+  "1026": {
+    "status": "success",
+    "method": "PayU",
+    "amount": 1250,
+    "transaction_id": "PAYU-1026",
+    "refunded": false
+  },
+  "1027": {
+    "status": "success",
+    "method": "UPI",
+    "amount": 300,
+    "transaction_id": "UPI-1027",
+    "refunded": true
+  },
+  "1028": {
+    "status": "success",
+    "method": "UPI",
+    "amount": 441,
+    "transaction_id": "UPI-1028",
+    "refunded": false
+  },
+  "1029": {
+    "status": "success",
+    "method": "Cash",
+    "amount": 590,
+    "transaction_id": "CASH-1029",
+    "refunded": false
+  },
+  "2001": {
+    "status": "success",
+    "method": "UPI",
+    "amount": 500,
+    "transaction_id": "UPI-2001",
+    "refunded": false
+  }
+}

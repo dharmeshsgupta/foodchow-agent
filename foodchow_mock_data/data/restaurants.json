@@ -1,0 +1,14 @@
+{
+  "R1": {
+    "name": "Spice Route Kitchen",
+    "city": "Surat",
+    "phone": "+91 90000 00001",
+    "gst_rate_percent": 5
+  },
+  "R2": {
+    "name": "Coastal Bites",
+    "city": "Ahmedabad",
+    "phone": "+91 90000 00002",
+    "gst_rate_percent": 5
+  }
+}

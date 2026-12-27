@@ -1,0 +1,17 @@
+{
+  "O1": {
+    "status": "online",
+    "receive_online_orders": true,
+    "last_order_received": "1023"
+  },
+  "O2": {
+    "status": "online",
+    "receive_online_orders": false,
+    "last_order_received": null
+  },
+  "O3": {
+    "status": "online",
+    "receive_online_orders": true,
+    "last_order_received": "2001"
+  }
+}

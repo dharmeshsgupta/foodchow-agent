@@ -1,0 +1,30 @@
+{
+  "P1": {
+    "outlet_id": "O1",
+    "name": "Kitchen printer",
+    "status": "offline",
+    "ip": "192.168.1.50",
+    "last_successful_print": "2026-12-26T19:42:00+05:30"
+  },
+  "P2": {
+    "outlet_id": "O1",
+    "name": "Billing printer",
+    "status": "online",
+    "ip": "192.168.1.51",
+    "last_successful_print": "2026-12-26T20:41:00+05:30"
+  },
+  "P3": {
+    "outlet_id": "O2",
+    "name": "Billing printer",
+    "status": "paper_out",
+    "ip": "192.168.2.50",
+    "last_successful_print": "2026-12-26T18:20:00+05:30"
+  },
+  "P4": {
+    "outlet_id": "O3",
+    "name": "Billing printer",
+    "status": "online",
+    "ip": "192.168.3.50",
+    "last_successful_print": "2026-12-26T19:00:00+05:30"
+  }
+}
