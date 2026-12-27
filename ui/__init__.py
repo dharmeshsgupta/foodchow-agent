@@ -1,0 +1,2 @@
+"""FoodChow Streamlit dashboard package."""
+
