@@ -36,6 +36,7 @@ class Triage(BaseModel):
     ] = Field(
         description=(
             "'other' = not about FoodChow restaurant software. Orders, bills and refunds are FoodChow topics. "
+            "Refund requests are always 'payment', never 'online_ordering'. "
             "'account_security' = hacked account, unknown login, or account deletion. "
             "A short follow-up keeps the earlier topic."
         )
@@ -163,6 +164,36 @@ def _user_asked_for_human(messages) -> bool:
     return any(kw in text for kw in _HUMAN_REQUEST_KEYWORDS)
 
 
+def _user_asked_for_refund(messages) -> bool:
+    text = _last_human_text(messages).lower()
+    return "refund" in text or "money back" in text
+
+
+def _find_eligible_unexecuted_refund(messages) -> str | None:
+    """If user asked for a refund, check_refund_eligibility was eligible, and execute_refund was not called in this turn, return order_id."""
+    if not _user_asked_for_refund(messages):
+        return None
+    human_indices = [i for i, m in enumerate(messages) if m.type == "human"]
+    if not human_indices:
+        return None
+    start = human_indices[-1]
+    eligible_oid = None
+    for m in messages[start + 1 :]:
+        if m.type == "ai" and any(c.get("name") == "execute_refund" for c in (getattr(m, "tool_calls", None) or [])):
+            return None
+        if m.type == "tool":
+            if m.name == "execute_refund":
+                return None
+            if m.name == "check_refund_eligibility":
+                try:
+                    payload = json.loads(m.content) if isinstance(m.content, str) else {}
+                except Exception:
+                    payload = {}
+                if isinstance(payload, dict) and payload.get("eligible") is True and payload.get("order_id"):
+                    eligible_oid = str(payload["order_id"])
+    return eligible_oid
+
+
 def _is_charge_dispute(messages, model_flag: bool) -> bool:
     if not model_flag:
         return False
@@ -232,17 +263,21 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
             (
                 "system",
                 "You classify support chats of FoodChow, a restaurant software company. Classify the LAST user message. "
-                "Note: payment_dispute is true ONLY when the user says a charge is wrong (charged twice or wrong amount). "
+                "Note: refund requests are always category='payment' (never 'online_ordering'). "
+                "payment_dispute is true ONLY when the user says a charge is wrong (charged twice or wrong amount). "
                 "A refund request or 'money deducted but order not confirmed' is NOT a payment_dispute (set payment_dispute=false).",
             ),
             ("human", transcript(state["messages"])),
         ])
+        category = triage.category
+        if _user_asked_for_refund(state["messages"]) and category != "account_security":
+            category = "payment"
         is_dispute = _is_charge_dispute(state["messages"], triage.payment_dispute)
         asked_human = _user_asked_for_human(state["messages"])
         articles = kb_search(triage.search_query)
         failed = 0 if triage.says_fixed else state.get("failed_attempts", 0) + int(triage.says_not_fixed)
         reason = ""
-        if triage.category == "account_security":
+        if category == "account_security":
             reason = "account security"
         elif asked_human:
             reason = "user asked for a human"
@@ -252,12 +287,12 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
             reason = "troubleshooting failed twice"
         found = ", ".join(f"{a['id']} ({a['score']:.2f})" for a in articles)
         out = {
-            "category": triage.category,
+            "category": category,
             "says_fixed": triage.says_fixed,
             "articles": articles,
             "failed_attempts": failed,
             "escalate_reason": reason,
-            "trace": [f"classify: {triage.category} | search: {triage.search_query} | found: {found}"],
+            "trace": [f"classify: {category} | search: {triage.search_query} | found: {found}"],
         }
         if triage.says_fixed:
             out["weak_turns"] = 0
@@ -292,27 +327,40 @@ Help articles:
         extra_reason = state.get("escalate_reason", "")
 
         if not getattr(reply, "tool_calls", None):
-            missing_oid = _find_stuck_order_missing_payment(state["messages"])
-            if missing_oid:
-                try:
-                    payment_res = TOOL_MAP["get_payment_status"].invoke({"order_id": missing_oid}, config)
-                except Exception as e:
-                    payment_res = {"error": f"{type(e).__name__}: {e}"}
-                pay_text = json.dumps(payment_res)
-                extra_trace.append(f"tool: get_payment_status({{'order_id': {missing_oid!r}}}) -> {pay_text[:200]}")
-                extra_permissions.append(
-                    {"tool": "get_payment_status", "args": {"order_id": missing_oid}, "level": "allow", "decision": "allowed"}
+            refund_oid = _find_eligible_unexecuted_refund(state["messages"])
+            if refund_oid:
+                reply = AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "execute_refund",
+                            "args": {"order_id": refund_oid},
+                            "id": f"auto_refund_{refund_oid}",
+                        }
+                    ],
                 )
-                if "error" in payment_res:
-                    extra_reason = "backend failure"
-                elif payment_res.get("conflict"):
-                    extra_reason = "conflicting payment information"
-                payment_note = (
-                    f"\n\n[Payment check for order {missing_oid}]\n"
-                    f"get_payment_status result: {pay_text}\n"
-                    f"Compare this payment status with order {missing_oid}'s order/sync status and explain the comparison clearly to the user."
-                )
-                reply = bound.invoke([SystemMessage(content=system + payment_note)] + state["messages"])
+            else:
+                missing_oid = _find_stuck_order_missing_payment(state["messages"])
+                if missing_oid:
+                    try:
+                        payment_res = TOOL_MAP["get_payment_status"].invoke({"order_id": missing_oid}, config)
+                    except Exception as e:
+                        payment_res = {"error": f"{type(e).__name__}: {e}"}
+                    pay_text = json.dumps(payment_res)
+                    extra_trace.append(f"tool: get_payment_status({{'order_id': {missing_oid!r}}}) -> {pay_text[:200]}")
+                    extra_permissions.append(
+                        {"tool": "get_payment_status", "args": {"order_id": missing_oid}, "level": "allow", "decision": "allowed"}
+                    )
+                    if "error" in payment_res:
+                        extra_reason = "backend failure"
+                    elif payment_res.get("conflict"):
+                        extra_reason = "conflicting payment information"
+                    payment_note = (
+                        f"\n\n[Payment check for order {missing_oid}]\n"
+                        f"get_payment_status result: {pay_text}\n"
+                        f"Compare this payment status with order {missing_oid}'s order/sync status and explain the comparison clearly to the user."
+                    )
+                    reply = bound.invoke([SystemMessage(content=system + payment_note)] + state["messages"])
 
         out = {"messages": [reply]}
         if extra_trace:

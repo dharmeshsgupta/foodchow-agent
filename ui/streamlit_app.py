@@ -179,6 +179,18 @@ def _reset_chat_state():
     st.session_state["last_ticket_id"] = None
 
 
+def _on_user_change():
+    users = load_users()
+    selected = st.session_state.get("selected_user")
+    if not selected or selected not in users:
+        return
+    owner_options = [uid for uid in users if users[uid]["role"] != "support"] or list(users.keys())
+    if users[selected]["role"] != "support":
+        _reset_chat_state()
+    elif st.session_state.get("approval_owner_id") in owner_options:
+        st.session_state["support_target_user"] = st.session_state["approval_owner_id"]
+
+
 def _apply_turn_result(res: dict, owner_id: str):
     st.session_state["last_status"] = res.get("status")
     st.session_state["last_confidence"] = res.get("confidence")
@@ -213,16 +225,9 @@ def main():
             index=user_ids.index("U2") if "U2" in user_ids else 0,
             format_func=lambda uid: f"{uid} - {users[uid]['name']} ({users[uid]['role']}, {users[uid].get('restaurant_id') or 'all'})",
             key="selected_user",
+            on_change=_on_user_change,
         )
         owner_options = [uid for uid in user_ids if users[uid]["role"] != "support"] or user_ids
-        if "prev_selected_user" not in st.session_state:
-            st.session_state["prev_selected_user"] = selected_user
-        elif st.session_state["prev_selected_user"] != selected_user:
-            st.session_state["prev_selected_user"] = selected_user
-            if users[selected_user]["role"] != "support":
-                _reset_chat_state()
-            elif st.session_state.get("approval_owner_id") in owner_options:
-                st.session_state["support_target_user"] = st.session_state["approval_owner_id"]
 
         st.text_input("Thread ID", key="thread_id")
         col_new, col_load = st.columns(2)
