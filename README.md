@@ -106,7 +106,7 @@ flowchart LR
 - [`ui/streamlit_app.py`](ui/streamlit_app.py) — Streamlit UI calling port `8000` with a `180s` timeout and loading spinners: user picker (`U1`, `U2`, `U3`, `S1`), chat box, `New chat`, `Load thread`, `Refresh chat`, `Approve`/`Reject` (or `Send to FoodChow support` for `support_approval`), specialist, confidence, and token totals display, wrapped Trace View (`wrap_lines=True`), and Support Tickets tab with customer reply & resolve controls.
 - [`scripts/demo.py`](scripts/demo.py) — Runs the 20-question retrieval test and 24 demo runs covering all 13 demo scenarios (`--offline` or live).
 - [`eval/scenarios.json`](eval/scenarios.json) & [`scripts/evaluate.py`](scripts/evaluate.py) — 18 test scenarios with expected category, article, tools, and escalation; prints `PASS`/`FAIL` and a total score (`--offline` or live).
-- [`tests/`](tests/) — 56 pytest tests using `FakeLLM`, `FakeEmbeddings`, `TestClient`, live `uvicorn` servers, and Streamlit `AppTest`.
+- [`tests/`](tests/) — 60 pytest tests using `FakeLLM`, `FakeEmbeddings`, `TestClient`, live `uvicorn` servers, and Streamlit `AppTest`.
 
 ---
 
@@ -114,17 +114,18 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    START((START)) --> classify["classify (supervisor)<br/>(Triage + search_kb + route)"]
+    START((START)) --> classify["classify (supervisor)<br/>(Triage + search_kb + pick specialist)"]
     classify -->|"account_security / human request"| escalate
     classify -->|"says_fixed == true"| close["close<br/>('Glad it is resolved...')"]
     classify -->|"category == 'other'"| offtopic["offtopic<br/>('I can only help with FoodChow...')"]
-    classify -->|"pos / kds / printer"| devices["devices specialist<br/>(13 tools)"]
-    classify -->|"online_ordering / menu"| ordering["ordering specialist<br/>(9 tools)"]
-    classify -->|"payment"| payments["payments specialist<br/>(12 tools)"]
-    classify -->|"setup / account"| account["account specialist<br/>(3 tools)"]
-    devices & ordering & payments & account -->|"has tool_calls"| tools["run_tools<br/>Pass 1: check_permission + interrupt<br/>Pass 2: run allowed tools"]
-    tools --> devices & ordering & payments & account
-    devices & ordering & payments & account -->|"no tool_calls"| escalate["escalate<br/>(save SQLite ticket if rule matched;<br/>remove 'Is it resolved?')"]
+    classify -->|"pos / kds / printer"| devices["devices specialist<br/>(13 tools, plan max 4 checks)"]
+    classify -->|"online_ordering / menu"| ordering["ordering specialist<br/>(9 tools, plan max 4 checks)"]
+    classify -->|"payment"| payments["payments specialist<br/>(12 tools, plan max 4 checks)"]
+    classify -->|"setup / account"| account["account specialist<br/>(3 tools, plan max 4 checks)"]
+    devices & ordering & payments & account -->|"has tool_calls"| tools["run_tools<br/>Pass 1: check_permission + interrupt<br/>Pass 2: act + verify via read tool"]
+    tools -->|"rounds < 6"| devices & ordering & payments & account
+    tools -->|"rounds >= 6"| escalate["escalate<br/>(save SQLite ticket;<br/>human replies via /tickets/{id}/reply)"]
+    devices & ordering & payments & account -->|"no tool_calls"| escalate
     escalate --> END((END))
     close --> END
     offtopic --> END
@@ -132,19 +133,21 @@ flowchart TD
 
 How each turn works in code (`app/graph.py`):
 1. **Supervisor Classify & Route:** `classify()` gets structured `Triage` fields from the LLM, calls `search_kb()`, detects language (`en`/`hi`/`gu`), and picks one specialist (`devices`, `ordering`, `payments`, or `account`). `_is_charge_dispute()` ensures `payment_dispute` is `True` only when the user says a charge is wrong (such as charged twice or wrong amount)—never for refund requests or `"money deducted but order not confirmed"`.
-2. **Scoped Specialists & History Trimming:** Each specialist receives only its own tool subset (`SPECIALIST_TOOLS`) and a short domain prompt (`SPECIALIST_PROMPTS`). `trim_messages_at_user_boundary()` sends only recent messages (up to `MAX_HISTORY_MESSAGES = 8`) to the LLM and always cuts at a `HumanMessage` boundary so tool calls are never orphaned. Input and output tokens are logged per turn (`logs/turns.jsonl`) and totaled in the API and dashboard.
-2. **Collect Approvals First:** `run_tools()` runs in two passes. Pass 1 checks `check_permission()` and calls `interrupt(...)` for every tool that needs confirmation or support approval. Pass 2 runs only after all approvals arrive, so LangGraph re-entering the node never runs a tool twice or ignores a `"no"`.
-3. **Human-Only `create_support_ticket`:** In `run_tools()`, `_user_asked_for_human()` checks the last user message. If the user did not ask for a human, `create_support_ticket` is denied in code and no ticket is created.
-4. **Stuck / Pending Order Payment Check:** If `get_order` or `get_order_status` returns a pending, failed, not-synced, or stuck/unconfirmed order and `get_payment_status` was not called yet in that turn, `agent()` calls `get_payment_status` itself, logs it in `trace` and `permission_decisions`, and asks the LLM to compare order and payment statuses for the user.
-5. **Code-Enforced Escalations & Clean Reply:** `escalate()` creates a SQLite ticket (with issue, trace steps, restaurant/order info, and summary) when any rule triggers:
+2. **Plan Before Acting (No Extra LLM Call):** On the first tool call of a turn, `_build_turn_plan()` writes a short plan (up to 4 checks) into `trace` (`plan: ...`) without making an extra model call.
+3. **Scoped Specialists & History Trimming:** Each specialist receives only its own tool subset (`SPECIALIST_TOOLS`) and a short domain prompt (`SPECIALIST_PROMPTS`). `trim_messages_at_user_boundary()` sends only recent messages (up to `MAX_HISTORY_MESSAGES = 8`) to the LLM and always cuts at a `HumanMessage` boundary so tool calls are never orphaned. Input and output tokens are logged per turn (`logs/turns.jsonl`) and totaled in the API and dashboard.
+4. **Collect Approvals, Act, & Verify:** `run_tools()` runs in two passes. Pass 1 checks `check_permission()` and calls `interrupt(...)` for every tool that needs confirmation or support approval. Pass 2 executes allowed tools and, after every successful action (`send_test_print`, `retry_order_sync`, `resend_order_to_kds`, `publish_menu`, `mark_item_sold_out`, `execute_refund`), calls its matching read tool (`ACTION_VERIFY_MAP`) and marks `"verified"` only if the state actually changed. Failed verifications increment `failed_attempts` (escalating after 2), and reaching `MAX_TOOL_ROUNDS = 6` in one message stops immediately and creates a ticket.
+5. **Human-Only `create_support_ticket`:** In `run_tools()`, `_user_asked_for_human()` checks the last user message. If the user did not ask for a human, `create_support_ticket` is denied in code; if the user did ask for a human, `classify()` routes to escalation directly.
+6. **Stuck / Pending Order Payment Check & Auto-Refund Execution:** If `get_order` or `get_order_status` returns a pending, failed, not-synced, or stuck/unconfirmed order and `get_payment_status` was not called yet in that turn, the specialist calls `get_payment_status` itself and compares both statuses. If the user asked for a refund and `check_refund_eligibility` returned `eligible: true` without `execute_refund`, code adds `execute_refund` once per message so approval runs.
+7. **Code-Enforced Escalations & Clean Reply:** `escalate()` creates a SQLite ticket (with issue, trace steps, restaurant/order info, and summary) when any rule triggers:
    - `account security` (`high` priority)
    - `payment dispute` (`high` priority)
-   - `troubleshooting failed twice` (`failed_attempts >= 2`)
+   - `troubleshooting failed twice` / `verification failed twice` (`failed_attempts >= 2`)
    - `refund needs approval` (staff refund attempt, or non-support user on `> 500` Rs)
    - `backend failure` (`"error"` from a tool or payment service unavailable)
    - `conflicting payment information` (`conflict=True`, `high` priority)
    - `critical POS outage` (all POS terminals at an outlet `offline`, `urgent` priority)
-   - `low confidence` (top KB article `< MIN_SCORE` and no tool was used)
+   - `too many tool rounds` (`>= 6` tool rounds in one message)
+   - `low confidence` (top KB article `< MIN_SCORE` and no tool was used for 2 consecutive weak turns)
    - `user asked for a human`
    When a ticket is created, `_strip_resolved_question()` removes `"Is it resolved?"` from the final reply.
 
@@ -248,7 +251,7 @@ Measured directly against the repo prompts, tool schemas (`estimate_tokens` ≈ 
 ## 8. Known Limitations & Future Improvements
 
 ### Known Limitations
-- **Tests and `--offline` scripts use fake models:** The 56 pytest tests, `scripts/demo.py --offline`, and `scripts/evaluate.py --offline` run with `FakeLLM` and `FakeEmbeddings`. Live Gemini/HF/Groq calls and downloading `paraphrase-multilingual-MiniLM-L12-v2` require internet access and API keys.
+- **Tests and `--offline` scripts use fake models:** The 60 pytest tests, `scripts/demo.py --offline`, and `scripts/evaluate.py --offline` run with `FakeLLM` and `FakeEmbeddings`. Live Gemini/HF/Groq calls and downloading `paraphrase-multilingual-MiniLM-L12-v2` require internet access and API keys.
 - **Fallback token estimation offline:** When an LLM provider omits `usage_metadata` / `response_metadata` (such as `FakeLLM` or structured `Triage` output), token counts use a `chars/4` estimate (`estimated: true`).
 - **Mock backend state is in memory:** `mock_api/main.py` stores restaurant/order/menu/device data in memory (reset via `POST /test/reset` or restart), while conversation history and tickets persist in SQLite (`foodchow.db`).
 - **Mock auth & keyword checks:** Login uses the `X-User-Id` header, and keyword guards target English plus key Hindi/Gujarati terms.

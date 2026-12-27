@@ -419,6 +419,99 @@ def _find_eligible_unexecuted_refund(messages) -> str | None:
     return eligible_oid
 
 
+MAX_TOOL_ROUNDS = 6
+
+ACTION_VERIFY_MAP = {
+    "execute_refund": ("get_payment_status", lambda args: {"order_id": args.get("order_id", "")}),
+    "retry_order_sync": ("get_order_status", lambda args: {"order_id": args.get("order_id", "")}),
+    "resend_order_to_kds": ("get_order_status", lambda args: {"order_id": args.get("order_id", "")}),
+    "publish_menu": ("get_menu_status", lambda args: {"outlet_id": args.get("outlet_id", "")}),
+    "mark_item_sold_out": ("get_menu_status", lambda args: {"outlet_id": args.get("outlet_id", "")}),
+    "send_test_print": ("get_printer_status", lambda args: {"printer_id": args.get("printer_id", "")}),
+}
+
+
+def _count_turn_tool_rounds(messages) -> int:
+    human_indices = [i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"]
+    start = human_indices[-1] + 1 if human_indices else 0
+    return sum(
+        1
+        for m in messages[start:]
+        if getattr(m, "type", None) == "ai" and getattr(m, "tool_calls", None)
+    )
+
+
+def _prior_printer_timestamp(messages, printer_id: str) -> str | None:
+    human_indices = [i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"]
+    start = human_indices[-1] + 1 if human_indices else 0
+    for m in reversed(messages[start:]):
+        if getattr(m, "type", None) == "tool" and getattr(m, "name", None) in (
+            "get_printer_status",
+            "get_last_successful_print",
+        ):
+            try:
+                payload = json.loads(m.content) if isinstance(m.content, str) else {}
+            except Exception:
+                payload = {}
+            if isinstance(payload, dict) and payload.get("printer_id") == printer_id:
+                return payload.get("last_successful_print")
+    return None
+
+
+def _is_action_verified(name: str, args: dict, read_res: dict, prior_print_ts: str | None = None) -> bool:
+    if not isinstance(read_res, dict) or "error" in read_res or "not_found" in read_res:
+        return False
+    if name == "execute_refund":
+        return read_res.get("refunded") is True
+    if name == "retry_order_sync":
+        return read_res.get("sync_status") == "synced"
+    if name == "resend_order_to_kds":
+        return read_res.get("kds_status") == "sent"
+    if name == "publish_menu":
+        if read_res.get("unpublished_changes") is not False:
+            return False
+        for item in read_res.get("items", []):
+            if item.get("online_price") != item.get("pos_price"):
+                return False
+            if item.get("stock") == "sold_out" and item.get("online_available") is not False:
+                return False
+        return True
+    if name == "mark_item_sold_out":
+        target = str(args.get("item_name", "")).lower()
+        for item in read_res.get("items", []):
+            if str(item.get("name", "")).lower() == target:
+                return item.get("stock") == "sold_out" and item.get("online_available") is False
+        return False
+    if name == "send_test_print":
+        ts = read_res.get("last_successful_print")
+        if read_res.get("status") != "online" or not ts:
+            return False
+        if prior_print_ts is not None and ts == prior_print_ts:
+            return False
+        return True
+    return False
+
+
+def _build_turn_plan(specialist_name: str, reply, tool_calls: list[dict]) -> list[str]:
+    text = str(getattr(reply, "text", "") or "").strip()
+    if text:
+        lines = [re.sub(r"^[-*\d.)\s]+", "", ln).strip() for ln in text.splitlines() if ln.strip()]
+        if lines:
+            return lines[:4]
+    steps = []
+    for call in tool_calls[:4]:
+        cname = call.get("name", "")
+        cargs = call.get("args", {})
+        if cargs:
+            arg_str = ", ".join(f"{k}={v}" for k, v in list(cargs.items())[:2])
+            steps.append(f"{cname}({arg_str})")
+        else:
+            steps.append(cname)
+    if not steps:
+        steps = [f"Investigate via {specialist_name} tools"]
+    return steps[:4]
+
+
 def _is_charge_dispute(messages, model_flag: bool) -> bool:
     if not model_flag:
         return False
@@ -538,6 +631,7 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
 Logged-in user: {user['name']} ({user['role']}).
 Rules:
 - Use only tool results and help articles. If a tool returns error or not_found, say so; never guess.
+- Say "verified" ONLY when an action result includes verification="verified". If verification="failed", explain that the change could not be confirmed.
 - Call create_support_ticket only if the user asks for a human.
 - If help articles are weak and you need more details before calling a tool, ask one short follow-up question.
 - After giving a fix or steps (when NOT escalating), ask: "Is it resolved?" Never ask "Is it resolved?" if escalating.
@@ -592,6 +686,10 @@ Help articles:
                     reply = bound.invoke(followup_messages)
                     tokens_list.append(extract_token_usage(reply, followup_messages, extra_tools=domain_tools))
 
+        if getattr(reply, "tool_calls", None) and _count_turn_tool_rounds(state["messages"]) == 0:
+            plan_steps = _build_turn_plan(specialist_name, reply, reply.tool_calls)
+            extra_trace.append("plan: " + " | ".join(plan_steps[:4]))
+
         out = {"messages": [reply], "token_usage": tokens_list}
         if extra_trace:
             out["trace"] = extra_trace
@@ -616,9 +714,11 @@ Help articles:
 
         # Pass 2: run the allowed tools and apply the escalation rules in code
         messages, trace, permissions, reason = [], [], [], state.get("escalate_reason", "")
+        failed_count = state.get("failed_attempts", 0)
         for call, level, allowed, why in plan:
             name, args = call["name"], call["args"]
             decision = why or "allowed"
+            prior_print_ts = _prior_printer_timestamp(state["messages"], args.get("printer_id", "")) if name == "send_test_print" else None
             if name == "create_support_ticket":  # the ticket is built in "escalate", with full context
                 if _user_asked_for_human(state["messages"]):
                     result = {"status": "a ticket will be created for the support team"}
@@ -633,6 +733,34 @@ Help articles:
                     result = TOOL_MAP[name].invoke(args, config)
                 except Exception as e:
                     result = {"error": f"{type(e).__name__}: {e}"}
+
+            # Verify after every successful action by calling its matching read tool
+            action_succeeded = (
+                isinstance(result, dict)
+                and (
+                    (name == "execute_refund" and result.get("refunded") is True)
+                    or (name != "execute_refund" and result.get("status") == "success")
+                )
+            )
+            if action_succeeded and name in ACTION_VERIFY_MAP:
+                read_tool_name, make_read_args = ACTION_VERIFY_MAP[name]
+                read_args = make_read_args(args)
+                try:
+                    read_res = TOOL_MAP[read_tool_name].invoke(read_args, config)
+                except Exception as e:
+                    read_res = {"error": f"{type(e).__name__}: {e}"}
+                verified = _is_action_verified(name, args, read_res, prior_print_ts=prior_print_ts)
+                result["verification"] = "verified" if verified else "failed"
+                trace.append(
+                    f"verify: {name} via {read_tool_name}({read_args}) -> {'verified' if verified else 'failed'}"
+                )
+                if verified:
+                    failed_count = 0
+                else:
+                    failed_count += 1
+                    if failed_count >= 2:
+                        reason = reason or "verification failed twice"
+
             terminals = result.get("pos_terminals") or result.get("terminals") or []
             if name == "execute_refund" and (
                 why == "staff cannot issue refunds" or (level == "support_approval" and not allowed)
@@ -650,7 +778,20 @@ Help articles:
             permissions.append(
                 {"tool": name, "args": args, "level": level, "decision": decision}
             )
-        return {"messages": messages, "trace": trace, "permission_decisions": permissions, "escalate_reason": reason, "weak_turns": 0}
+
+        rounds = _count_turn_tool_rounds(state["messages"])
+        if rounds >= MAX_TOOL_ROUNDS:
+            reason = reason or "too many tool rounds"
+            trace.append(f"stop: reached {rounds} tool rounds")
+
+        return {
+            "messages": messages,
+            "trace": trace,
+            "permission_decisions": permissions,
+            "escalate_reason": reason,
+            "failed_attempts": failed_count,
+            "weak_turns": 0,
+        }
 
     def escalate(state, config):
         messages, reason = state["messages"], state.get("escalate_reason", "")
@@ -731,10 +872,15 @@ Help articles:
             lambda s: "tools" if s["messages"][-1].tool_calls else "escalate",
             ["tools", "escalate"],
         )
+    def after_tools(state):
+        if _count_turn_tool_rounds(state["messages"]) >= MAX_TOOL_ROUNDS:
+            return "escalate"
+        return state.get("specialist", "devices")
+
     builder.add_conditional_edges(
         "tools",
-        lambda s: s.get("specialist", "devices"),
-        ["devices", "ordering", "payments", "account"],
+        after_tools,
+        ["devices", "ordering", "payments", "account", "escalate"],
     )
     builder.add_edge("escalate", END)
     builder.add_edge("offtopic", END)

@@ -16,7 +16,8 @@
    - `trim_messages_at_user_boundary()` keeps only the recent `MAX_HISTORY_MESSAGES` (`8`) cut on a `HumanMessage` boundary; `extract_token_usage()` records per-turn and cumulative tokens.
    - `SafeLLM` tries Gemini (`GEMINI_MODEL`, default `gemini-3.1-flash-lite`), then Hugging Face, then Groq (`openai/gpt-oss-120b`), cleaning Gemini fields with `text_only()` for backup models.
    - `check_permission()` enforces rules in Python across all specialists: staff cannot refund, managers confirm up to `500` rupees, refunds over `500` rupees need `support_approval`, and sync/KDS/menu changes need confirmation.
-   - `run_tools()` collects all `interrupt(...)` approvals in Pass 1 before running any tool in Pass 2.
+   - `run_tools()` collects all `interrupt(...)` approvals in Pass 1 before running any tool in Pass 2, verifies every successful action via its matching read tool (`ACTION_VERIFY_MAP`), counts verification failures toward 2-strike escalation, and stops at `MAX_TOOL_ROUNDS = 6` with a ticket.
+   - `_build_turn_plan()` logs up to 4 checks into `trace` before the first tool call of a turn without an extra model call.
    - Code checks block false `payment_dispute` flags on refund/deducted-pending messages, block `create_support_ticket` unless the user asked for a human, run `get_payment_status` when a stuck/pending order skipped it, and strip `"Is it resolved?"` whenever a ticket is created.
 
 4. **Tools & Mock Backend (`app/tools.py`, `mock_api/main.py`)**
