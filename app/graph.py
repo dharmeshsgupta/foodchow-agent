@@ -59,6 +59,7 @@ class State(MessagesState):
     trace: Annotated[list, operator.add]
     permission_decisions: Annotated[list, operator.add]
     failed_attempts: int
+    weak_turns: int
     escalate_reason: str
     tickets: dict
 
@@ -146,6 +147,7 @@ _HUMAN_REQUEST_KEYWORDS = (
     "log a ticket",
     "connect me to",
     "escalate",
+    "ticket",
 )
 
 
@@ -183,7 +185,7 @@ def transcript(messages, limit=10):
 
 
 def after_classify(state):
-    if state["category"] == "account_security":
+    if state["category"] == "account_security" or state.get("escalate_reason") == "user asked for a human":
         return "escalate"  # never act, go to a human
     if state["says_fixed"]:
         return "close"
@@ -236,17 +238,20 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
             ("human", transcript(state["messages"])),
         ])
         is_dispute = _is_charge_dispute(state["messages"], triage.payment_dispute)
+        asked_human = _user_asked_for_human(state["messages"])
         articles = kb_search(triage.search_query)
         failed = 0 if triage.says_fixed else state.get("failed_attempts", 0) + int(triage.says_not_fixed)
         reason = ""
         if triage.category == "account_security":
             reason = "account security"
+        elif asked_human:
+            reason = "user asked for a human"
         elif is_dispute:
             reason = "payment dispute"
         elif failed >= 2:
             reason = "troubleshooting failed twice"
         found = ", ".join(f"{a['id']} ({a['score']:.2f})" for a in articles)
-        return {
+        out = {
             "category": triage.category,
             "says_fixed": triage.says_fixed,
             "articles": articles,
@@ -254,6 +259,9 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
             "escalate_reason": reason,
             "trace": [f"classify: {triage.category} | search: {triage.search_query} | found: {found}"],
         }
+        if triage.says_fixed:
+            out["weak_turns"] = 0
+        return out
 
     def agent(state, config):
         user = current_user(config)
@@ -271,6 +279,7 @@ Rules:
 - Use only tool results and the help articles. If a tool returns error or not_found, say so. Never guess.
 - Never say an action was done unless the tool result says it succeeded.
 - Call create_support_ticket only if the user asks for a human.
+- If help articles are weak and you need more details before calling a tool, ask one short follow-up question.
 - After giving a fix or steps (when NOT escalating), ask: "Is it resolved?" Never ask "Is it resolved?" if you are escalating or creating a ticket.
 - Reply in the user's language, short and clear. Mention the article ID you used.
 
@@ -363,7 +372,7 @@ Help articles:
             permissions.append(
                 {"tool": name, "args": args, "level": level, "decision": decision}
             )
-        return {"messages": messages, "trace": trace, "permission_decisions": permissions, "escalate_reason": reason}
+        return {"messages": messages, "trace": trace, "permission_decisions": permissions, "escalate_reason": reason, "weak_turns": 0}
 
     def escalate(state, config):
         messages, reason = state["messages"], state.get("escalate_reason", "")
@@ -372,9 +381,12 @@ Help articles:
         threshold = min_score()
         weak = not state["articles"] or state["articles"][0]["score"] < threshold
         if not reason and weak and not used_tools:
+            weak_count = state.get("weak_turns", 0) + 1
+            if weak_count < 2:
+                return {"weak_turns": weak_count}
             reason = "low confidence"
         if not reason:
-            return {}
+            return {"weak_turns": 0} if state.get("weak_turns", 0) else {}
         tickets = dict(state.get("tickets") or {})
         if reason not in tickets:  # one ticket per reason in one chat
             user = current_user(config)
@@ -408,6 +420,7 @@ Help articles:
             "messages": [reply],
             "tickets": tickets,
             "failed_attempts": 0,
+            "weak_turns": 0,
             "trace": [f"escalated: {reason} -> {tickets[reason]}"],
         }
 

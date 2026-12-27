@@ -77,6 +77,10 @@ def text_only(messages):
     ]
 
 
+class AllModelsFailedError(RuntimeError):
+    """Raised when every configured LLM provider fails."""
+
+
 class SafeLLM:
     """Has the methods the notebook uses, and tries the models one after another."""
 
@@ -96,7 +100,7 @@ class SafeLLM:
                 return reply
             except Exception as e:
                 errors.append(f"{name} failed: {type(e).__name__}: {str(e)[:150]}")
-        raise RuntimeError("All models failed:\n" + "\n".join(errors))
+        raise AllModelsFailedError("All models failed:\n" + "\n".join(errors))
 
     def invoke(self, messages):
         return self._run(messages, lambda name, model: model)

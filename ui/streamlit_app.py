@@ -168,6 +168,17 @@ def _init_state():
             st.session_state[k] = v
 
 
+def _reset_chat_state():
+    st.session_state["thread_id"] = f"chat-{uuid.uuid4().hex[:6]}"
+    st.session_state["messages"] = []
+    st.session_state["trace"] = []
+    st.session_state["last_status"] = None
+    st.session_state["last_confidence"] = None
+    st.session_state["pending_approval"] = None
+    st.session_state["approval_owner_id"] = None
+    st.session_state["last_ticket_id"] = None
+
+
 def _apply_turn_result(res: dict, owner_id: str):
     st.session_state["last_status"] = res.get("status")
     st.session_state["last_confidence"] = res.get("confidence")
@@ -203,25 +214,30 @@ def main():
             format_func=lambda uid: f"{uid} - {users[uid]['name']} ({users[uid]['role']}, {users[uid].get('restaurant_id') or 'all'})",
             key="selected_user",
         )
+        owner_options = [uid for uid in user_ids if users[uid]["role"] != "support"] or user_ids
+        if "prev_selected_user" not in st.session_state:
+            st.session_state["prev_selected_user"] = selected_user
+        elif st.session_state["prev_selected_user"] != selected_user:
+            st.session_state["prev_selected_user"] = selected_user
+            if users[selected_user]["role"] != "support":
+                _reset_chat_state()
+            elif st.session_state.get("approval_owner_id") in owner_options:
+                st.session_state["support_target_user"] = st.session_state["approval_owner_id"]
 
         st.text_input("Thread ID", key="thread_id")
         col_new, col_load = st.columns(2)
         if col_new.button("New chat", use_container_width=True):
-            st.session_state["thread_id"] = f"chat-{uuid.uuid4().hex[:6]}"
-            st.session_state["messages"] = []
-            st.session_state["trace"] = []
-            st.session_state["last_status"] = None
-            st.session_state["last_confidence"] = None
-            st.session_state["pending_approval"] = None
-            st.session_state["approval_owner_id"] = None
-            st.session_state["last_ticket_id"] = None
+            _reset_chat_state()
             st.rerun()
 
         load_owner = selected_user
         if users[selected_user]["role"] == "support":
+            waiting_owner = st.session_state.get("approval_owner_id")
+            default_owner = waiting_owner if waiting_owner in owner_options else owner_options[0]
             load_owner = st.selectbox(
                 "Conversation owner (for Load / Approve)",
-                options=[uid for uid in user_ids if uid != "S1"] or user_ids,
+                options=owner_options,
+                index=owner_options.index(default_owner),
                 key="support_target_user",
             )
 
@@ -275,37 +291,56 @@ def main():
                     f"**Approval required ({approval.get('level')})** for `{approval.get('tool')}` "
                     f"with args `{approval.get('args')}` — {approval.get('why')} (thread owner: `{owner_id}`)"
                 )
-                b1, b2 = st.columns(2)
-                if b1.button("Approve", type="primary", use_container_width=True):
-                    try:
-                        with st.spinner("Submitting approval..."):
-                            res = send_approval(
-                                approver_id=selected_user,
-                                conversation_user_id=owner_id,
-                                thread_id=st.session_state["thread_id"],
-                                approved=True,
-                                base_url=api_url,
-                            )
-                        _apply_turn_result(res, owner_id)
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Approval failed: {e}")
-                if b2.button("Reject", use_container_width=True):
-                    try:
-                        with st.spinner("Submitting rejection..."):
-                            res = send_approval(
-                                approver_id=selected_user,
-                                conversation_user_id=owner_id,
-                                thread_id=st.session_state["thread_id"],
-                                approved=False,
-                                base_url=api_url,
-                            )
-                        _apply_turn_result(res, owner_id)
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Rejection failed: {e}")
+                if approval.get("level") == "support_approval" and users[selected_user]["role"] != "support":
+                    if st.button("Send to FoodChow support", type="primary", use_container_width=True):
+                        try:
+                            with st.spinner("Sending to FoodChow support..."):
+                                res = send_approval(
+                                    approver_id=selected_user,
+                                    conversation_user_id=owner_id,
+                                    thread_id=st.session_state["thread_id"],
+                                    approved=False,
+                                    base_url=api_url,
+                                )
+                            _apply_turn_result(res, owner_id)
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Could not send to support: {e}")
+                else:
+                    b1, b2 = st.columns(2)
+                    if b1.button("Approve", type="primary", use_container_width=True):
+                        try:
+                            with st.spinner("Submitting approval..."):
+                                res = send_approval(
+                                    approver_id=selected_user,
+                                    conversation_user_id=owner_id,
+                                    thread_id=st.session_state["thread_id"],
+                                    approved=True,
+                                    base_url=api_url,
+                                )
+                            _apply_turn_result(res, owner_id)
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Approval failed: {e}")
+                    if b2.button("Reject", use_container_width=True):
+                        try:
+                            with st.spinner("Submitting rejection..."):
+                                res = send_approval(
+                                    approver_id=selected_user,
+                                    conversation_user_id=owner_id,
+                                    thread_id=st.session_state["thread_id"],
+                                    approved=False,
+                                    base_url=api_url,
+                                )
+                            _apply_turn_result(res, owner_id)
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Rejection failed: {e}")
 
-            prompt = st.chat_input("Ask FoodChow support...")
+            prompt = st.chat_input(
+                "Please answer the approval first..." if approval else "Ask FoodChow support...",
+                disabled=bool(approval),
+            )
             if prompt:
                 st.session_state["messages"].append({"role": "user", "content": prompt})
                 try:

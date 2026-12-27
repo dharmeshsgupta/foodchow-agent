@@ -12,6 +12,7 @@ from langgraph.types import Command
 from pydantic import BaseModel
 
 import app.config as app_config
+from app.config import AllModelsFailedError
 from app.graph import _strip_resolved_question, build_graph, get_sqlite_checkpointer
 from app.rag import DATA, get_min_score, init_rag
 from app.tools import get_ticket, list_tickets
@@ -196,6 +197,13 @@ def create_app(
     def resolve_min_score() -> float:
         return float(min_score_fn()) if min_score_fn is not None else float(get_min_score())
 
+    def _pending_approval(snapshot):
+        if snapshot and snapshot.tasks:
+            for task in snapshot.tasks:
+                if task.interrupts:
+                    return task.interrupts[0].value
+        return None
+
     @api.get("/health")
     def health():
         return {"status": "ok"}
@@ -204,12 +212,34 @@ def create_app(
     def chat_endpoint(req: ChatRequest, user: dict = Depends(_get_user)):
         graph = get_graph()
         config = {"configurable": {"thread_id": _graph_thread_id(user["id"], req.thread_id), "user": user}}
-        prev = graph.get_state(config).values or {}
+        snapshot = graph.get_state(config)
+        prev = snapshot.values or {}
+        pending = _pending_approval(snapshot)
+        if pending is not None:
+            return ChatResponse(
+                reply="Please answer the approval first",
+                status="needs_approval",
+                confidence=compute_confidence(prev.get("articles"), resolve_min_score()),
+                approval=pending,
+                ticket_id=None,
+                trace=[],
+            )
+
         seen_trace = len(prev.get("trace", []))
         seen_msgs = len(prev.get("messages", []))
         seen_perms = len(prev.get("permission_decisions", []))
 
-        result = graph.invoke({"messages": [("user", req.message)]}, config)
+        try:
+            result = graph.invoke({"messages": [("user", req.message)]}, config)
+        except AllModelsFailedError:
+            return ChatResponse(
+                reply="The assistant is busy, please try again in a minute",
+                status="answered",
+                confidence=compute_confidence(prev.get("articles"), resolve_min_score()),
+                approval=None,
+                ticket_id=None,
+                trace=["error: all models failed"],
+            )
         return _build_turn_response(
             result=result,
             seen_trace=seen_trace,
@@ -225,9 +255,9 @@ def create_app(
     def approve_endpoint(req: ApproveRequest, approver: dict = Depends(_get_user)):
         if req.conversation_user_id not in DATA["users"]:
             raise HTTPException(status_code=404, detail="Conversation user not found")
+        if approver["role"] != "support" and approver["id"] != req.conversation_user_id:
+            raise HTTPException(status_code=403, detail="Only the conversation owner or support can answer this approval")
         conv_user = {"id": req.conversation_user_id, **DATA["users"][req.conversation_user_id]}
-        if approver["role"] != "support" and approver.get("restaurant_id") != conv_user.get("restaurant_id"):
-            raise HTTPException(status_code=403, detail="Cannot approve for another restaurant")
 
         graph = get_graph()
         config = {
@@ -237,8 +267,8 @@ def create_app(
             }
         }
         snapshot = graph.get_state(config)
-        has_interrupt = bool(snapshot and snapshot.tasks and any(t.interrupts for t in snapshot.tasks))
-        if not has_interrupt:
+        pending = _pending_approval(snapshot)
+        if pending is None:
             raise HTTPException(status_code=400, detail="No pending approval for this conversation")
 
         prev = snapshot.values or {}
@@ -247,10 +277,20 @@ def create_app(
         seen_perms = len(prev.get("permission_decisions", []))
 
         # Approver's role ALWAYS comes from server data (DATA["users"]), never from request body.
-        result = graph.invoke(
-            Command(resume={"approved": bool(req.approved), "role": approver["role"]}),
-            config,
-        )
+        try:
+            result = graph.invoke(
+                Command(resume={"approved": bool(req.approved), "role": approver["role"]}),
+                config,
+            )
+        except AllModelsFailedError:
+            return ChatResponse(
+                reply="The assistant is busy, please try again in a minute",
+                status="answered",
+                confidence=compute_confidence(prev.get("articles"), resolve_min_score()),
+                approval=None,
+                ticket_id=None,
+                trace=["error: all models failed"],
+            )
         return _build_turn_response(
             result=result,
             seen_trace=seen_trace,

@@ -53,7 +53,7 @@ cd C:\Projects\FoodChow\foodchow-agent
 **Window 3 — Streamlit Dashboard (`http://localhost:8501`):**
 ```powershell
 cd C:\Projects\FoodChow\foodchow-agent
-.\.venv\Scripts\streamlit.exe run ui/streamlit_app.py
+.\.venv\Scripts\streamlit.exe run ui/streamlit_app.py --server.address localhost
 ```
 
 ### Run tests, demo, and evaluation (PowerShell)

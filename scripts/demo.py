@@ -249,8 +249,11 @@ def run_demos(offline: bool = False, live_mock_api: bool = False) -> list[dict]:
     saved_db = app_config.TICKET_DB_PATH
     saved_delay = app_config.RETRY_BASE_DELAY
 
-    hits, total, min_score = run_retrieval_test(offline=offline)
-    print(f"=== Retrieval Test ===\nCorrect article in top 2: {hits}/{total}    MIN_SCORE = {min_score:.3f}\n")
+    if offline:
+        print("=== Retrieval Test ===\nSkipped in --offline mode (search uses fake results).\n")
+    else:
+        hits, total, min_score = run_retrieval_test(offline=False)
+        print(f"=== Retrieval Test ===\nCorrect article in top 2: {hits}/{total}    MIN_SCORE = {min_score:.3f}\n")
 
     records = []
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -310,7 +313,11 @@ def run_demos(offline: bool = False, live_mock_api: bool = False) -> list[dict]:
                         approval_idx += 1
                         out = graph.invoke(Command(resume=ans), config)
 
-                article_ids = [f"{a['id']} ({a['score']:.2f})" for a in (out.get("articles") or [])]
+                article_ids = (
+                    [str(a["id"]) for a in (out.get("articles") or [])]
+                    if offline
+                    else [f"{a['id']} ({a['score']:.2f})" for a in (out.get("articles") or [])]
+                )
                 tool_calls = [
                     f"{c['name']}({c['args']})"
                     for m in out.get("messages", [])
