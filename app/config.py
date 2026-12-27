@@ -16,16 +16,22 @@ except ImportError:
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
-MOCK_DATA_DIR = Path(os.getenv("FOODCHOW_DATA_DIR", BASE_DIR / "foodchow_mock_data"))
-CHROMA_DIR = Path(os.getenv("FOODCHOW_CHROMA_DIR", BASE_DIR / "chroma_db"))
-TICKET_DB_PATH = Path(os.getenv("FOODCHOW_DB_PATH", BASE_DIR / "foodchow.db"))
-LOG_PATH = Path(os.getenv("FOODCHOW_LOG_PATH", BASE_DIR / "logs" / "turns.jsonl"))
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
-RETRY_BASE_DELAY = float(os.getenv("FOODCHOW_RETRY_DELAY", "0.05"))
-MOCK_API_URL = os.getenv("FOODCHOW_MOCK_API_URL", "http://127.0.0.1:8001")
-MOCK_API_TIMEOUT = float(os.getenv("FOODCHOW_MOCK_API_TIMEOUT", "2.0"))
-MOCK_API_TIMEOUT_DELAY = float(os.getenv("FOODCHOW_MOCK_API_TIMEOUT_DELAY", "5.0"))
-MAX_HISTORY_MESSAGES = int(os.getenv("FOODCHOW_MAX_HISTORY_MESSAGES", "8"))
+
+def _env(name: str, default: str) -> str:
+    value = os.getenv(name)
+    return value if value else default
+
+
+MOCK_DATA_DIR = Path(_env("FOODCHOW_DATA_DIR", str(BASE_DIR / "foodchow_mock_data")))
+CHROMA_DIR = Path(_env("FOODCHOW_CHROMA_DIR", str(BASE_DIR / "chroma_db")))
+TICKET_DB_PATH = Path(_env("FOODCHOW_DB_PATH", str(BASE_DIR / "foodchow.db")))
+LOG_PATH = Path(_env("FOODCHOW_LOG_PATH", str(BASE_DIR / "logs" / "turns.jsonl")))
+GEMINI_MODEL = _env("GEMINI_MODEL", "gemini-3.1-flash-lite")
+RETRY_BASE_DELAY = float(_env("FOODCHOW_RETRY_DELAY", "0.05"))
+MOCK_API_URL = _env("FOODCHOW_MOCK_API_URL", "http://127.0.0.1:8001")
+MOCK_API_TIMEOUT = float(_env("FOODCHOW_MOCK_API_TIMEOUT", "2.0"))
+MOCK_API_TIMEOUT_DELAY = float(_env("FOODCHOW_MOCK_API_TIMEOUT_DELAY", "5.0"))
+MAX_HISTORY_MESSAGES = int(_env("FOODCHOW_MAX_HISTORY_MESSAGES", "8"))
 
 FORCE_BACKUP = False  # set True to test the backup (Gemini is skipped)
 

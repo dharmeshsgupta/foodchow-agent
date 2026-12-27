@@ -9,7 +9,7 @@ from typing import Optional
 import httpx
 import streamlit as st
 
-DEFAULT_API_URL = os.getenv("FOODCHOW_SUPPORT_API_URL", "http://127.0.0.1:8000")
+DEFAULT_API_URL = os.getenv("FOODCHOW_SUPPORT_API_URL") or "http://127.0.0.1:8000"
 REQUEST_TIMEOUT = 180.0
 USERS_FILE = Path(__file__).resolve().parent.parent / "foodchow_mock_data" / "data" / "users.json"
 
@@ -173,7 +173,7 @@ def send_ticket_reply(
 
 
 def _init_state():
-    api_url = os.getenv("FOODCHOW_SUPPORT_API_URL", DEFAULT_API_URL)
+    api_url = os.getenv("FOODCHOW_SUPPORT_API_URL") or DEFAULT_API_URL
     defaults = {
         "api_url": api_url,
         "thread_id": f"chat-{uuid.uuid4().hex[:6]}",
