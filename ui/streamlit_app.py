@@ -226,9 +226,7 @@ def main():
 
         st.text_input("Thread ID", key="thread_id")
         col_new, col_load = st.columns(2)
-        if col_new.button("New chat", use_container_width=True):
-            _reset_chat_state()
-            st.rerun()
+        col_new.button("New chat", on_click=_reset_chat_state, use_container_width=True)
 
         load_owner = selected_user
         if users[selected_user]["role"] == "support":

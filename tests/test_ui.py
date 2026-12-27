@@ -158,6 +158,13 @@ def test_streamlit_apptest_chat_approve_trace_and_tickets(tmp_path, monkeypatch)
         assert not at.exception
         assert len(at.dataframe) == 1
         assert any("TKT-001" in m.value for m in at.markdown)
+        # Switch back to U2 and click "New chat" -> must not raise StreamlitWidgetAlreadyInstantiatedError
+        at.selectbox(key="selected_user").set_value("U2").run()
+        assert not at.exception
+        old_thread = at.text_input(key="thread_id").value
+        next(b for b in at.button if b.label == "New chat").click().run()
+        assert not at.exception
+        assert at.text_input(key="thread_id").value != old_thread
     finally:
         server.should_exit = True
         t.join(timeout=3)
