@@ -304,7 +304,7 @@ curl -X POST http://127.0.0.1:8001/actions/execute-refund/1025
 
 | Command (Windows / macOS & Linux) | Needs API Key & Internet? | What it does |
 | --- | --- | --- |
-| Windows: `.\.venv\Scripts\pytest.exe -v`<br/>macOS/Linux: `.venv/bin/pytest -v` | **No** (fake LLM & fake embeddings; LangSmith forced off) | Runs all `67` unit, API, live-server, UI (`AppTest`), and graph tests. |
+| Windows: `.\.venv\Scripts\pytest.exe -v`<br/>macOS/Linux: `.venv/bin/pytest -v` | **No** (fake LLM & fake embeddings; LangSmith forced off) | Runs all `79` unit, API, live-server, UI (`AppTest`), and graph tests. |
 | Windows: `.\.venv\Scripts\python.exe scripts/demo.py --offline`<br/>macOS/Linux: `.venv/bin/python scripts/demo.py --offline` | **No** (fake LLM & fake search) | Runs all 13 demo scenarios (24 runs) and prints tool calls, permissions, and results. |
 | Windows: `.\.venv\Scripts\python.exe scripts/evaluate.py --offline`<br/>macOS/Linux: `.venv/bin/python scripts/evaluate.py --offline` | **No** (fake LLM & fake search) | Checks all 18 scenarios in `eval/scenarios.json` and prints PASS/FAIL + total score. |
 | Windows: `.\.venv\Scripts\python.exe scripts/demo.py`<br/>macOS/Linux: `.venv/bin/python scripts/demo.py` | **Yes** (`GOOGLE_API_KEY` + internet) | Runs the `20`-question retrieval test (`MIN_SCORE`) plus all 13 demo scenarios with live LLM & embeddings. |
@@ -329,7 +329,7 @@ foodchow-agent/
 ├── foodchow_mock_data/    # Committed JSON mock data (9 tables), 19 KB articles, 20 eval Qs
 ├── eval/scenarios.json    # 18 evaluation scenarios
 ├── scripts/               # demo.py and evaluate.py (--offline or live)
-├── tests/                 # 67 pytest tests
+├── tests/                 # 79 pytest tests
 ├── docs/architecture.md   # Component architecture notes
 ├── .env.example           # Empty template for .env
 ├── pytest.ini             # Pytest settings

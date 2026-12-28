@@ -165,17 +165,18 @@ SPECIALIST_TOOLS = {
 SPECIALIST_PROMPTS = {
     "devices": (
         "You are the FoodChow Devices specialist (POS, KDS, printers). "
-        "Check restaurant/outlet IDs first if unclear, then inspect device or order sync status before answering. "
-        "Never claim a test print, sync, or KDS resend succeeded unless the tool returned success."
+        "Check restaurant/outlet IDs first if unclear. For printer issues, call BOTH get_printer_status and get_last_successful_print. "
+        "For previous-order questions, call get_recent_orders. Never claim test print, sync, or KDS succeeded unless verified."
     ),
     "ordering": (
-        "You are the FoodChow Ordering & Menu specialist (online ordering, menu items, stock, prices). "
-        "Check outlet, menu, KDS, or POS status before answering; use publish_menu or mark_item_sold_out when needed."
+        "You are the FoodChow Ordering & Menu specialist (online ordering, menu, KDS, POS). "
+        "Check outlet and menu status before answering; for sold-out items online, call get_restaurant, get_menu_status, then ALWAYS call mark_item_sold_out (never just ask in text). "
+        "Use publish_menu, get_kds_status, or get_pos_status when needed."
     ),
     "payments": (
         "You are the FoodChow Payments & Refunds specialist. "
-        "If payment was deducted/successful but order is stuck/pending/not confirmed, check order, payment, POS, and KDS, compare them, and offer retry_order_sync. "
-        "For refunds: call check_refund_eligibility, calculate_refund, then execute_refund (system handles approval)."
+        "If payment was deducted/successful but order is not confirmed/pending, call get_order, get_payment_status, get_pos_status, and get_kds_status, then compare them. "
+        "For refunds: ALWAYS call check_refund_eligibility, then calculate_refund, then execute_refund."
     ),
     "account": (
         "You are the FoodChow Setup & Account specialist (new outlet setup, printer setup, password reset, restaurant details). "
@@ -279,7 +280,8 @@ def _find_order_missing_payment(messages) -> str | None:
     user_mentions_stuck = any(w in user_text for w in ("stuck", "pending", "not confirmed", "unconfirmed"))
     user_asks_payment = _is_payment_query(messages) and not _user_asked_for_refund(messages)
 
-    candidate_orders = list(re.findall(r"\b\d{4}\b", user_text)) if user_asks_payment else []
+    order_numbers = re.findall(r"(?:order|ऑर्डर|ઓર્ડર|#)\s*(?:number|no\.?)?\s*#?\s*(\d{4})\b", user_text)
+    candidate_orders = order_numbers if user_asks_payment else []
     payment_checked = set()
     for m in messages[start + 1 :]:
         if m.type != "tool":
@@ -310,6 +312,170 @@ def _find_order_missing_payment(messages) -> str | None:
     for oid in candidate_orders:
         if oid not in payment_checked:
             return oid
+    return None
+
+
+def _find_printer_missing_last_print(messages) -> str | None:
+    """Return printer_id if get_printer_status ran in this turn without get_last_successful_print."""
+    human_indices = [i for i, m in enumerate(messages) if m.type == "human"]
+    if not human_indices:
+        return None
+    start = human_indices[-1]
+    checked_printers = []
+    last_print_checked = set()
+    for m in messages[start + 1 :]:
+        if m.type != "tool":
+            continue
+        try:
+            payload = json.loads(m.content) if isinstance(m.content, str) else {}
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict) or "error" in payload or "not_found" in payload:
+            continue
+        pid = payload.get("printer_id")
+        if m.name == "get_printer_status" and pid:
+            checked_printers.append(str(pid))
+        elif m.name == "get_last_successful_print" and pid:
+            last_print_checked.add(str(pid))
+    for pid in checked_printers:
+        if pid not in last_print_checked:
+            return pid
+    return None
+
+
+def _find_missing_deducted_checks(messages) -> tuple[str | None, list[str]]:
+    """For 'payment deducted but order not confirmed', return (order_id, missing tool names)."""
+    text = _last_human_text(messages).lower()
+    is_deducted_case = "deducted" in text or (
+        _is_payment_query(messages)
+        and not _user_asked_for_refund(messages)
+        and any(w in text for w in ("not confirmed", "unconfirmed", "pending"))
+    )
+    if not is_deducted_case:
+        return None, []
+    human_indices = [i for i, m in enumerate(messages) if m.type == "human"]
+    start = human_indices[-1] if human_indices else 0
+    seen_tools = set()
+    oid = next(iter(re.findall(r"\b\d{4}\b", text)), None)
+    for m in messages[start + 1 :]:
+        if m.type != "tool":
+            continue
+        seen_tools.add(m.name)
+        if oid is None:
+            try:
+                payload = json.loads(m.content) if isinstance(m.content, str) else {}
+            except Exception:
+                payload = {}
+            if isinstance(payload, dict) and payload.get("order_id"):
+                oid = str(payload["order_id"])
+    if not oid:
+        return None, []
+    needed = [t for t in ("get_order", "get_payment_status", "get_pos_status", "get_kds_status") if t not in seen_tools]
+    return oid, needed
+
+
+def _ensure_calculate_refund_before_execute(reply, messages):
+    """Ensure calculate_refund is called whenever execute_refund is queued and calculate_refund wasn't called yet."""
+    tool_calls = list(getattr(reply, "tool_calls", None) or [])
+    if not tool_calls:
+        return reply
+    exec_call = next((c for c in tool_calls if c.get("name") == "execute_refund"), None)
+    if not exec_call:
+        return reply
+    oid = (exec_call.get("args") or {}).get("order_id")
+    if not oid:
+        return reply
+    human_indices = [i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"]
+    start = human_indices[-1] + 1 if human_indices else 0
+    already_checked = any(
+        getattr(m, "type", None) == "tool" and getattr(m, "name", None) == "check_refund_eligibility"
+        for m in messages[start:]
+    ) or any(c.get("name") == "check_refund_eligibility" for c in tool_calls)
+    already_calc = any(
+        getattr(m, "type", None) == "tool" and getattr(m, "name", None) == "calculate_refund"
+        for m in messages[start:]
+    ) or any(c.get("name") == "calculate_refund" for c in tool_calls)
+    if not already_checked or already_calc:
+        return reply
+    idx = tool_calls.index(exec_call)
+    tool_calls.insert(idx, {"name": "calculate_refund", "args": {"order_id": oid}, "id": f"auto_calc_{oid}"})
+    return AIMessage(
+        content=getattr(reply, "content", ""),
+        tool_calls=tool_calls,
+        id=getattr(reply, "id", None),
+        usage_metadata=getattr(reply, "usage_metadata", None),
+        response_metadata=getattr(reply, "response_metadata", None) or {},
+    )
+
+
+def _ensure_menu_status_before_sold_out(reply, messages):
+    """Ensure get_menu_status runs before mark_item_sold_out if not checked yet in this turn."""
+    tool_calls = list(getattr(reply, "tool_calls", None) or [])
+    if not tool_calls:
+        return reply
+    sold_call = next((c for c in tool_calls if c.get("name") == "mark_item_sold_out"), None)
+    if not sold_call:
+        return reply
+    oid = (sold_call.get("args") or {}).get("outlet_id")
+    if not oid:
+        return reply
+    human_indices = [i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"]
+    start = human_indices[-1] + 1 if human_indices else 0
+    already_menu = any(
+        getattr(m, "type", None) == "tool" and getattr(m, "name", None) == "get_menu_status"
+        for m in messages[start:]
+    ) or any(c.get("name") == "get_menu_status" for c in tool_calls)
+    if already_menu:
+        return reply
+    idx = tool_calls.index(sold_call)
+    tool_calls.insert(idx, {"name": "get_menu_status", "args": {"outlet_id": oid}, "id": f"auto_menu_{oid}"})
+    return AIMessage(
+        content=getattr(reply, "content", ""),
+        tool_calls=tool_calls,
+        id=getattr(reply, "id", None),
+        usage_metadata=getattr(reply, "usage_metadata", None),
+        response_metadata=getattr(reply, "response_metadata", None) or {},
+    )
+
+
+def _find_sold_out_item_needing_action(messages) -> tuple[str, str] | None:
+    """If user reports a sold-out item still online and get_menu_status showed sold_out + online_available=True without acting, return (outlet_id, item_name)."""
+    if not _is_sold_out_online_issue(messages):
+        return None
+    human_indices = [i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"]
+    if not human_indices:
+        return None
+    start = human_indices[-1]
+    user_text = _last_human_text(messages).lower()
+
+    call_outlets = {}
+    menu_results = []
+    for m in messages[start + 1 :]:
+        if getattr(m, "type", None) == "ai":
+            for c in (getattr(m, "tool_calls", None) or []):
+                if c.get("name") == "get_menu_status" and c.get("id"):
+                    call_outlets[c["id"]] = (c.get("args") or {}).get("outlet_id")
+        elif getattr(m, "type", None) == "tool":
+            if m.name in ("mark_item_sold_out", "publish_menu"):
+                return None
+            if m.name == "get_menu_status":
+                oid = call_outlets.get(getattr(m, "tool_call_id", None))
+                try:
+                    payload = json.loads(m.content) if isinstance(m.content, str) else {}
+                except Exception:
+                    payload = {}
+                if oid and isinstance(payload, dict):
+                    menu_results.append((oid, payload.get("items") or []))
+
+    for oid, items in reversed(menu_results):
+        candidates = [
+            it for it in items
+            if it.get("stock") == "sold_out" and it.get("online_available") is True and it.get("name")
+        ]
+        if not candidates:
+            continue
+        preferred = next((it for it in candidates if it["name"].lower() in user_text), candidates[0])
+        return str(oid), str(preferred["name"])
     return None
 
 
@@ -394,7 +560,7 @@ BACKEND_FAILURE_MESSAGES = {
 }
 
 KDS_ONLINE_OFF_FIRST_SENTENCES = {
-    "en": "Kitchen display (KDS) has receive_online_orders set to false, so the kitchen is not receiving online orders.",
+    "en": "Online orders are switched off on the kitchen screen (setting receive_online_orders is false). Turn this setting on in the KDS settings.",
     "hi": "किचन डिस्प्ले (KDS) में receive_online_orders बंद (false) है, इसलिए किचन को ऑनलाइन ऑर्डर नहीं मिल रहे हैं।",
     "gu": "કિચન ડિસ્પ્લે (KDS) માં receive_online_orders બંધ (false) છે, તેથી કિચનને ઓનલાઈન ઓર્ડર મળી રહ્યા નથી.",
 }
@@ -458,6 +624,22 @@ def _is_payment_query(messages) -> bool:
             "रिफंड",
             "પેમેન્ટ",
             "રિફંડ",
+        )
+    )
+
+
+def _is_account_security_issue(messages) -> bool:
+    text = _last_human_text(messages).lower()
+    return any(
+        k in text
+        for k in (
+            "delete account",
+            "delete my account",
+            "hacked",
+            "unknown login",
+            "unauthorized login",
+            "अकाउंट डिलीट",
+            "એકાઉન્ટ ડિલીટ",
         )
     )
 
@@ -786,7 +968,7 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
                 "system",
                 "You classify support chats of FoodChow, a restaurant software company. Classify the LAST user message. "
                 "Note: kitchen screen / KDS / kitchen not receiving online orders problems MUST be category='kds' (never 'online_ordering'). "
-                "Checking an order number (unless payment/refund) or a stuck order MUST be category='pos'. "
+                "Checking an order number (unless payment/refund) or a stuck order MUST be category='pos', with search_query='POS not syncing order stuck' (even on follow-ups like 'What about my previous order?'). "
                 "A sold-out item still showing online or available MUST be category='menu'. "
                 "Refund requests are always category='payment' (never 'online_ordering'). "
                 "payment_dispute is true ONLY when the user says a charge is wrong (charged twice or wrong amount). "
@@ -801,7 +983,9 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
         model_trace_lines = _format_llm_trace_lines(router_llm, "classify")
         classify_tokens = extract_token_usage(triage, classify_messages)
         category = triage.category
-        if category != "account_security":
+        if _is_account_security_issue(state["messages"]):
+            category = "account_security"
+        elif category != "account_security":
             if _user_asked_for_refund(state["messages"]) or _is_payment_query(state["messages"]):
                 category = "payment"
             elif _is_kds_issue(state["messages"]):
@@ -818,7 +1002,16 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
         )
         is_dispute = _is_charge_dispute(state["messages"], triage.payment_dispute)
         asked_human = _user_asked_for_human(state["messages"])
-        articles = kb_search(triage.search_query)
+        search_query = triage.search_query
+        if category == "account_security" and "account security" not in search_query.lower():
+            search_query = "Account security concerns delete account"
+        elif category == "menu" and _is_sold_out_online_issue(state["messages"]) and "sold out" not in search_query.lower():
+            search_query = "Sold-out item still showing as available sold out"
+        elif category == "pos" and not _is_payment_query(state["messages"]):
+            hist_lower = transcript(state["messages"], 6).lower()
+            if "stuck" in hist_lower and "sync" not in search_query.lower() and "pos" not in search_query.lower():
+                search_query = "POS not syncing order stuck"
+        articles = kb_search(search_query)
         failed = 0 if triage.says_fixed else state.get("failed_attempts", 0) + int(triage.says_not_fixed)
         reason = ""
         if category == "account_security":
@@ -881,42 +1074,153 @@ Help articles:
 
         if not getattr(reply, "tool_calls", None):
             refund_oid = _find_eligible_unexecuted_refund(state["messages"])
+            if not refund_oid and _user_asked_for_refund(state["messages"]):
+                req_oid = next(iter(re.findall(r"\b\d{4}\b", _last_human_text(state["messages"]))), None)
+                if req_oid:
+                    human_indices = [i for i, m in enumerate(state["messages"]) if m.type == "human"]
+                    start_idx = human_indices[-1] + 1 if human_indices else 0
+                    already_checked = any(
+                        getattr(m, "type", None) == "tool" and getattr(m, "name", None) in ("check_refund_eligibility", "execute_refund")
+                        for m in state["messages"][start_idx:]
+                    )
+                    if not already_checked:
+                        try:
+                            elig = TOOL_MAP["check_refund_eligibility"].invoke({"order_id": req_oid}, config)
+                        except Exception as e:
+                            elig = {"error": f"{type(e).__name__}: {e}"}
+                        elig_text = json.dumps(elig)
+                        extra_trace.append(f"tool: check_refund_eligibility({{'order_id': {req_oid!r}}}) -> {elig_text[:200]}")
+                        extra_permissions.append(
+                            {"tool": "check_refund_eligibility", "args": {"order_id": req_oid}, "level": "allow", "decision": "allowed"}
+                        )
+                        if isinstance(elig, dict) and elig.get("eligible") is True:
+                            refund_oid = req_oid
             if refund_oid:
-                reply = AIMessage(
-                    content="",
-                    tool_calls=[
-                        {
-                            "name": "execute_refund",
-                            "args": {"order_id": refund_oid},
-                            "id": f"auto_refund_{refund_oid}",
-                        }
-                    ],
+                human_indices = [i for i, m in enumerate(state["messages"]) if m.type == "human"]
+                start_idx = human_indices[-1] + 1 if human_indices else 0
+                already_calc = any(
+                    getattr(m, "type", None) == "tool" and getattr(m, "name", None) == "calculate_refund"
+                    for m in state["messages"][start_idx:]
                 )
+                queued = []
+                if not already_calc:
+                    queued.append({"name": "calculate_refund", "args": {"order_id": refund_oid}, "id": f"auto_calc_{refund_oid}"})
+                queued.append({"name": "execute_refund", "args": {"order_id": refund_oid}, "id": f"auto_refund_{refund_oid}"})
+                reply = AIMessage(content="", tool_calls=queued)
             else:
-                missing_oid = _find_order_missing_payment(state["messages"])
-                if missing_oid:
-                    try:
-                        payment_res = TOOL_MAP["get_payment_status"].invoke({"order_id": missing_oid}, config)
-                    except Exception as e:
-                        payment_res = {"error": f"{type(e).__name__}: {e}"}
-                    pay_text = json.dumps(payment_res)
-                    extra_trace.append(f"tool: get_payment_status({{'order_id': {missing_oid!r}}}) -> {pay_text[:200]}")
-                    extra_permissions.append(
-                        {"tool": "get_payment_status", "args": {"order_id": missing_oid}, "level": "allow", "decision": "allowed"}
+                sold_target = _find_sold_out_item_needing_action(state["messages"])
+                if sold_target:
+                    sold_oid, sold_name = sold_target
+                    reply = AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "mark_item_sold_out",
+                                "args": {"outlet_id": sold_oid, "item_name": sold_name},
+                                "id": f"auto_soldout_{sold_oid}",
+                            }
+                        ],
                     )
-                    if "error" in payment_res:
-                        extra_reason = "backend failure"
-                    elif payment_res.get("conflict"):
-                        extra_reason = "conflicting payment information"
-                    payment_note = (
-                        f"\n\n[Payment check for order {missing_oid}]\n"
-                        f"get_payment_status result: {pay_text}\n"
-                        f"Answer using ONLY exact facts returned in tool results above (order/payment status, amount, method, transaction_id). Never state facts not present in tool results."
-                    )
-                    followup_messages = [SystemMessage(content=system + payment_note)] + recent_messages
-                    reply = bound.invoke(followup_messages)
-                    extra_trace.extend(_format_llm_trace_lines(spec_llm, specialist_name))
-                    tokens_list.append(extract_token_usage(reply, followup_messages, extra_tools=domain_tools))
+                else:
+                    extra_notes = []
+                    # Safeguard 1: payment deducted + order not confirmed checks order, payment, POS, KDS
+                    ded_oid, missing_ded = _find_missing_deducted_checks(state["messages"])
+                    if ded_oid and missing_ded:
+                        outlet_id = None
+                        for m in reversed(state["messages"]):
+                            if getattr(m, "type", None) == "tool" and getattr(m, "name", None) in ("get_order", "get_order_status"):
+                                try:
+                                    p = json.loads(m.content) if isinstance(m.content, str) else {}
+                                except Exception:
+                                    p = {}
+                                if isinstance(p, dict) and p.get("outlet_id"):
+                                    outlet_id = str(p["outlet_id"])
+                                    break
+                        if "get_order" in missing_ded or outlet_id is None:
+                            order_res = TOOL_MAP["get_order"].invoke({"order_id": ded_oid}, config)
+                            if isinstance(order_res, dict) and order_res.get("outlet_id"):
+                                outlet_id = str(order_res["outlet_id"])
+                            if "get_order" in missing_ded:
+                                o_txt = json.dumps(order_res)
+                                extra_trace.append(f"tool: get_order({{'order_id': {ded_oid!r}}}) -> {o_txt[:200]}")
+                                extra_permissions.append({"tool": "get_order", "args": {"order_id": ded_oid}, "level": "allow", "decision": "allowed"})
+                                if "error" in order_res:
+                                    extra_reason = "backend failure"
+                                extra_notes.append(f"get_order({ded_oid}) result: {o_txt}")
+                        for tname in ("get_payment_status", "get_pos_status", "get_kds_status"):
+                            if tname not in missing_ded:
+                                continue
+                            if tname == "get_payment_status":
+                                targs = {"order_id": ded_oid}
+                            elif outlet_id:
+                                targs = {"outlet_id": outlet_id}
+                            else:
+                                continue
+                            try:
+                                tres = TOOL_MAP[tname].invoke(targs, config)
+                            except Exception as e:
+                                tres = {"error": f"{type(e).__name__}: {e}"}
+                            t_txt = json.dumps(tres)
+                            extra_trace.append(f"tool: {tname}({targs}) -> {t_txt[:200]}")
+                            extra_permissions.append({"tool": tname, "args": targs, "level": "allow", "decision": "allowed"})
+                            if "error" in tres:
+                                extra_reason = "backend failure"
+                            elif tres.get("conflict"):
+                                extra_reason = "conflicting payment information"
+                            extra_notes.append(f"{tname} result: {t_txt}")
+
+                    # Safeguard 2: explicit payment query / stuck order missing get_payment_status
+                    missing_oid = None
+                    if not extra_notes:
+                        missing_oid = _find_order_missing_payment(state["messages"])
+                        if missing_oid:
+                            try:
+                                payment_res = TOOL_MAP["get_payment_status"].invoke({"order_id": missing_oid}, config)
+                            except Exception as e:
+                                payment_res = {"error": f"{type(e).__name__}: {e}"}
+                            pay_text = json.dumps(payment_res)
+                            extra_trace.append(f"tool: get_payment_status({{'order_id': {missing_oid!r}}}) -> {pay_text[:200]}")
+                            extra_permissions.append(
+                                {"tool": "get_payment_status", "args": {"order_id": missing_oid}, "level": "allow", "decision": "allowed"}
+                            )
+                            if "error" in payment_res:
+                                extra_reason = "backend failure"
+                            elif payment_res.get("conflict"):
+                                extra_reason = "conflicting payment information"
+                            extra_notes.append(f"get_payment_status({missing_oid}) result: {pay_text}")
+
+                    # Safeguard 3: printer check missing get_last_successful_print
+                    missing_pid = _find_printer_missing_last_print(state["messages"])
+                    if missing_pid:
+                        try:
+                            lp_res = TOOL_MAP["get_last_successful_print"].invoke({"printer_id": missing_pid}, config)
+                        except Exception as e:
+                            lp_res = {"error": f"{type(e).__name__}: {e}"}
+                        lp_text = json.dumps(lp_res)
+                        extra_trace.append(f"tool: get_last_successful_print({{'printer_id': {missing_pid!r}}}) -> {lp_text[:200]}")
+                        extra_permissions.append(
+                            {"tool": "get_last_successful_print", "args": {"printer_id": missing_pid}, "level": "allow", "decision": "allowed"}
+                        )
+                        if "error" in lp_res:
+                            extra_reason = "backend failure"
+                        extra_notes.append(f"get_last_successful_print({missing_pid}) result: {lp_text}")
+
+                    if extra_notes:
+                        joined_notes = "\n".join(extra_notes)
+                        header = f"[Payment check for order {missing_oid}]" if (not missing_ded and not missing_pid and missing_oid) else "[Additional diagnostic tool results]"
+                        note = (
+                            f"\n\n{header}\n{joined_notes}\n"
+                            "Answer using ONLY exact facts returned in tool results above. Never state facts not present in tool results."
+                        )
+                        followup_messages = [SystemMessage(content=system + note)] + recent_messages
+                        reply = bound.invoke(followup_messages)
+                        extra_trace.extend(_format_llm_trace_lines(spec_llm, specialist_name))
+                        tokens_list.append(extract_token_usage(reply, followup_messages, extra_tools=domain_tools))
+
+        if getattr(reply, "tool_calls", None) and specialist_name == "payments":
+            reply = _ensure_calculate_refund_before_execute(reply, state["messages"])
+        elif getattr(reply, "tool_calls", None) and specialist_name == "ordering":
+            reply = _ensure_menu_status_before_sold_out(reply, state["messages"])
 
         if getattr(reply, "tool_calls", None) and _count_turn_tool_rounds(state["messages"]) == 0:
             plan_steps = _build_turn_plan(specialist_name, reply, reply.tool_calls)
@@ -924,7 +1228,7 @@ Help articles:
         elif not getattr(reply, "tool_calls", None):
             if _turn_has_failed_verification(state["messages"]):
                 reply = _sanitize_unverified_claim(reply)
-            if _kds_online_orders_disabled(state["messages"]):
+            if state.get("category") == "kds" and _kds_online_orders_disabled(state["messages"]):
                 reply = _ensure_kds_disabled_first(reply, state.get("language", "en"))
 
         out = {"messages": [reply], "token_usage": tokens_list}

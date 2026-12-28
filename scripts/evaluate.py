@@ -5,6 +5,7 @@ import copy
 import json
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 import app.config as app_config
+from app.config import AllModelsFailedError, redact_secrets
 import mock_api.main as mock_api_main
 from app.graph import Triage, build_graph
 from app.rag import ARTICLES, DATA, search_kb
@@ -192,8 +194,10 @@ def evaluate_scenarios(
     scenarios_path: Path = DEFAULT_SCENARIOS_PATH,
     offline: bool = False,
     live_mock_api: bool = False,
+    delay: float | None = None,
 ) -> tuple[int, int, list[dict]]:
     scenarios = json.loads(Path(scenarios_path).read_text(encoding="utf-8"))
+    between_delay = (0.0 if offline else 4.0) if delay is None else float(delay)
     saved_data = copy.deepcopy(DATA)
     saved_fail = FAIL["mode"]
     saved_db = app_config.TICKET_DB_PATH
@@ -245,17 +249,37 @@ def evaluate_scenarios(
                 config = {"configurable": {"thread_id": f"{user_id}-{thread}", "user": user}}
 
                 approvals = list(sc.get("approvals", []))
-                approval_idx = 0
-                out = {}
-                for msg in sc["turns"]:
-                    out = graph.invoke({"messages": [("user", msg)]}, config)
-                    while "__interrupt__" in out and out["__interrupt__"]:
-                        if approval_idx < len(approvals):
-                            ans = approvals[approval_idx]
-                            approval_idx += 1
-                        else:
-                            ans = {"approved": False, "role": user["role"]}
-                        out = graph.invoke(Command(resume=ans), config)
+
+                def _run_one_scenario():
+                    approval_idx = 0
+                    out_state = {}
+                    for msg in sc["turns"]:
+                        out_state = graph.invoke({"messages": [("user", msg)]}, config)
+                        while "__interrupt__" in out_state and out_state["__interrupt__"]:
+                            if approval_idx < len(approvals):
+                                ans = approvals[approval_idx]
+                                approval_idx += 1
+                            else:
+                                ans = {"approved": False, "role": user["role"]}
+                            out_state = graph.invoke(Command(resume=ans), config)
+                    return out_state
+
+                if idx > 0 and between_delay > 0:
+                    time.sleep(between_delay)
+
+                try:
+                    try:
+                        out = _run_one_scenario()
+                    except AllModelsFailedError:
+                        if offline:
+                            raise
+                        print(f"  [retrying {sc['id']} after 15s pause]", flush=True)
+                        time.sleep(15.0)
+                        out = _run_one_scenario()
+                except Exception as e:
+                    reason = redact_secrets(f"{type(e).__name__}: {e}")[:600]
+                    results.append({"id": sc["id"], "passed": False, "failures": [f"did not run: {reason}"]})
+                    continue
 
                 actual_category = out.get("category")
                 actual_articles = [a.get("id") for a in (out.get("articles") or [])]
@@ -303,12 +327,14 @@ def main() -> int:
     parser.add_argument("--scenarios", type=Path, default=DEFAULT_SCENARIOS_PATH)
     parser.add_argument("--offline", action="store_true", help="Run with deterministic offline fake LLM/embeddings")
     parser.add_argument("--live-mock-api", action="store_true", help="Call running mock_api on MOCK_API_URL instead of in-process TestClient")
+    parser.add_argument("--delay", type=float, default=None, help="Seconds to pause between live scenarios (default 4.0)")
     args = parser.parse_args()
 
     passed, total, results = evaluate_scenarios(
         scenarios_path=args.scenarios,
         offline=args.offline,
         live_mock_api=args.live_mock_api,
+        delay=args.delay,
     )
     for r in results:
         status = "PASS" if r["passed"] else "FAIL"

@@ -374,4 +374,30 @@ def test_cooldown_skips_model_5_minutes_on_timeout_504_429_and_try_all_if_all_sk
     assert safe.invoke([("human", "hi")]).text == "ok from m1"
     assert calls == {"m1": 4, "m2": 3}
 
+    # 6. If active provider (e.g. HF 402) fails while others are in cooldown, still retry skipped models cleanly
+    app_config.clear_model_cooldowns()
+    state_flags = {"groq": "429", "gemini": "timeout", "hf": "402"}
+
+    class _ThreeStub:
+        def __init__(self, key):
+            self.key = key
+            self.model_name = key
+
+        def invoke(self, m):
+            mode = state_flags[self.key]
+            if mode == "429":
+                raise RuntimeError("429 RPD")
+            if mode == "timeout":
+                raise TimeoutError("ReadTimeout")
+            if mode == "402":
+                raise RuntimeError("Error code: 402")
+            return AIMessage(content=f"recovered {self.key}")
+
+    safe3 = SafeLLM([("Groq", _ThreeStub("groq")), ("Gemini", _ThreeStub("gemini")), ("Hugging Face", _ThreeStub("hf"))])
+    with pytest.raises(app_config.AllModelsFailedError):
+        safe3.invoke([("human", "hi")])
+    # Now Gemini recovers -> even if HF tries active/cooldown, Gemini recovers immediately without waiting 5m
+    state_flags["gemini"] = "ok"
+    assert safe3.invoke([("human", "hi")]).text == "recovered gemini"
+
 

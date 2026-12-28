@@ -57,13 +57,13 @@ def _is_cooldown_error(exc: Exception) -> bool:
     if any(tok in name for tok in ("timeout", "ratelimit", "resourceexhausted", "deadlineexceeded")):
         return True
     for attr in ("status_code", "code"):
-        if getattr(exc, attr, None) in (429, 504):
+        if getattr(exc, attr, None) in (401, 402, 403, 429, 504):
             return True
     resp = getattr(exc, "response", None)
-    if getattr(resp, "status_code", None) in (429, 504):
+    if getattr(resp, "status_code", None) in (401, 402, 403, 429, 504):
         return True
     msg = str(exc).lower()
-    return bool(re.search(r"\b(?:429|504|timeout|timed out|time out|rate[_ ]?limit|too many requests)\b", msg))
+    return bool(re.search(r"\b(?:401|402|403|429|504|timeout|timed out|time out|rate[_ ]?limit|too many requests)\b", msg))
 
 
 def secret(name: str):
@@ -80,7 +80,7 @@ def _make_gemini():
             model=_env("GEMINI_MODEL", GEMINI_MODEL),
             api_key=secret("GOOGLE_API_KEY"),
             max_retries=2,
-            timeout=30,
+            timeout=60,
             rate_limiter=_GEMINI_RATE_LIMITER,
         ),
     )
@@ -196,15 +196,19 @@ class SafeLLM:
                 del _COOLDOWN_UNTIL[k]
             active = [(lbl, n, m) for lbl, n, m in labeled if _COOLDOWN_UNTIL.get(lbl, 0.0) <= now]
 
-        all_skipped = not active
-        candidates = labeled if all_skipped else active
-        if all_skipped:
-            errors = []
-        else:
-            active_labels = {lbl for lbl, _, _ in active}
-            errors = [f"{lbl} skipped (5m cooldown)" for lbl, _, _ in labeled if lbl not in active_labels]
+        active_labels = {lbl for lbl, _, _ in active}
+        skipped = [(lbl, n, m) for lbl, n, m in labeled if lbl not in active_labels]
+        # Try active models first; if all active fail (or none are active), try skipped models as last resort.
+        candidates = active + skipped if active else labeled
+        errors = []
+        tried_active = 0
 
         for label, name, model in candidates:
+            if active and tried_active == len(active):
+                # Active models all failed; do not emit bogus cooldown skip messages for fallback retries.
+                pass
+            if active and tried_active < len(active):
+                tried_active += 1
             try:
                 sent = messages if name == "Gemini" else text_only(messages)
                 reply = prepare(name, model).invoke(sent)
@@ -212,10 +216,12 @@ class SafeLLM:
                     raise ValueError("empty reply")
                 with _COOLDOWN_LOCK:
                     _COOLDOWN_UNTIL.pop(label, None)
-                if errors:
-                    print(f"  [using {label}] {errors[-1]}")
+                skipped_note = [f"{lbl} skipped (5m cooldown)" for lbl, _, _ in skipped] if (active and tried_active <= len(active) and label in active_labels and skipped) else []
+                logged_errs = skipped_note + errors
+                if logged_errs:
+                    print(f"  [using {label}] {logged_errs[-1]}")
                 with self._lock:
-                    self._run_traces.append({"model": label, "failed": list(errors)})
+                    self._run_traces.append({"model": label, "failed": logged_errs})
                 return reply
             except Exception as e:
                 if _is_cooldown_error(e):
