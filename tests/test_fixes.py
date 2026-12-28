@@ -237,3 +237,102 @@ def test_support_api_loads_search_model_on_startup_and_ui_timeout(monkeypatch, t
     finally:
         if close_after:
             client.close()
+
+
+def test_ticket_reply_removes_sentence_offering_or_asking_to_create_ticket(tmp_path):
+    """When a ticket is created, remove any sentence offering or asking to create a ticket."""
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+
+    def classify_fn(messages):
+        return Triage(
+            category="pos",
+            search_query="pos offline",
+            says_not_fixed=False,
+            says_fixed=False,
+            payment_dispute=False,
+        )
+
+    def agent_fn(messages):
+        if messages[-1].type == "tool":
+            return AIMessage(
+                content=(
+                    "All POS terminals at Vesu are offline. "
+                    "Would you like me to create a support ticket? "
+                    "I can also open a ticket for our team if needed. "
+                    "Is it resolved?"
+                )
+            )
+        return AIMessage(content="", tool_calls=[{"name": "get_pos_status", "args": {"outlet_id": "O2"}, "id": "pos_offer"}])
+
+    api = main_mod.create_app(
+        llm_client=FakeLLM(classify_fn, agent_fn),
+        db_path=tmp_path / "strip_offer.db",
+        log_path=tmp_path / "strip_offer.jsonl",
+        search_fn=_fake_search,
+        min_score_fn=lambda: 0.35,
+    )
+    with TestClient(api) as client:
+        res = client.post(
+            "/chat",
+            headers={"X-User-Id": "U2"},
+            json={"thread_id": "strip_offer", "message": "POS at Vesu is down"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "escalated"
+        reply = body["reply"]
+        assert "All POS terminals at Vesu are offline." in reply
+        assert f"Ticket {body['ticket_id']}" in reply
+        assert "would you like me to create" not in reply.lower()
+        assert "open a ticket" not in reply.lower()
+        assert "is it resolved" not in reply.lower()
+
+
+def test_all_models_fail_prints_each_models_real_error_without_keys(monkeypatch, tmp_path, capsys):
+    """When all models fail, print each model's real error to stdout without leaking API keys."""
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+    from app.config import SafeLLM
+
+    fake_google_key = "AIzaSyTestFakeGoogleKey123456"
+    fake_groq_key = "gsk_testFakeGroqSecret654321"
+    monkeypatch.setenv("GOOGLE_API_KEY", fake_google_key)
+    monkeypatch.setenv("GROQ_API_KEY", fake_groq_key)
+
+    class _ErrModel:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def invoke(self, m):
+            raise self.exc
+
+        def bind_tools(self, tools):
+            return self
+
+        def with_structured_output(self, schema, **kwargs):
+            return self
+
+    safe_llm = SafeLLM([
+        ("Gemini", _ErrModel(RuntimeError(f"429 quota exceeded at ?key={fake_google_key}"))),
+        ("Groq", _ErrModel(TimeoutError(f"Request timed out with Bearer {fake_groq_key}"))),
+    ])
+    api = main_mod.create_app(
+        llm_client=safe_llm,
+        db_path=tmp_path / "fail_log.db",
+        log_path=tmp_path / "fail_log.jsonl",
+        search_fn=_fake_search,
+        min_score_fn=lambda: 0.35,
+    )
+    capsys.readouterr()
+    with TestClient(api) as client:
+        res = client.post("/chat", headers={"X-User-Id": "U2"}, json={"thread_id": "err1", "message": "Printer broken"})
+        assert res.status_code == 200
+        assert res.json()["reply"] == "The assistant is busy, please try again in a minute"
+
+    out = capsys.readouterr().out
+    assert "Gemini failed: RuntimeError: 429 quota exceeded" in out
+    assert "Groq failed: TimeoutError: Request timed out" in out
+    assert "[REDACTED]" in out
+    assert fake_google_key not in out
+    assert fake_groq_key not in out

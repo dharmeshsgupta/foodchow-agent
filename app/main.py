@@ -13,7 +13,7 @@ from langgraph.types import Command
 from pydantic import BaseModel
 
 import app.config as app_config
-from app.config import AllModelsFailedError
+from app.config import AllModelsFailedError, redact_secrets
 from app.graph import _strip_resolved_question, build_graph, detect_language, get_sqlite_checkpointer
 from app.rag import DATA, get_min_score, init_rag
 from app.tools import get_ticket, list_tickets, reply_to_ticket
@@ -272,7 +272,8 @@ def create_app(
 
         try:
             result = graph.invoke({"messages": [("user", req.message)]}, config)
-        except AllModelsFailedError:
+        except AllModelsFailedError as err:
+            print(redact_secrets(str(err)), flush=True)
             lang = detect_language(req.message, fallback=prev.get("language", "en"))
             return ChatResponse(
                 reply=BUSY_MESSAGES.get(lang, BUSY_MESSAGES["en"]),
@@ -327,7 +328,8 @@ def create_app(
                 Command(resume={"approved": bool(req.approved), "role": approver["role"]}),
                 config,
             )
-        except AllModelsFailedError:
+        except AllModelsFailedError as err:
+            print(redact_secrets(str(err)), flush=True)
             lang = prev.get("language", "en")
             return ChatResponse(
                 reply=BUSY_MESSAGES.get(lang, BUSY_MESSAGES["en"]),

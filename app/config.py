@@ -1,6 +1,7 @@
 """Configuration and LLM provider fallback setup (moved from notebook Cell 2)."""
 
 import os
+import re
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -84,6 +85,23 @@ def text_only(messages):
     ]
 
 
+_SECRET_ENV_NAMES = ("GOOGLE_API_KEY", "HF_TOKEN", "GROQ_API_KEY", "LANGSMITH_API_KEY", "LANGCHAIN_API_KEY")
+
+
+def redact_secrets(text: str) -> str:
+    """Mask API keys and bearer tokens before printing or logging error details."""
+    cleaned = str(text or "")
+    for env_name in _SECRET_ENV_NAMES:
+        val = os.getenv(env_name)
+        if val:
+            cleaned = cleaned.replace(val, "[REDACTED]")
+    cleaned = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]+", r"\1[REDACTED]", cleaned)
+    cleaned = re.sub(r"(?i)([?&](?:key|api_key|token)=)[^&\s'\"]+", r"\1[REDACTED]", cleaned)
+    cleaned = re.sub(r"(?i)((?:api[_-]?key|token|secret)\s*[:=]\s*['\"]?)[A-Za-z0-9._\-]+", r"\1[REDACTED]", cleaned)
+    cleaned = re.sub(r"\b(?:AIza[0-9A-Za-z\-_]{10,}|hf_[0-9A-Za-z]{8,}|gsk_[0-9A-Za-z]{8,}|lsv2_[0-9A-Za-z_]{8,}|sk-[0-9A-Za-z\-_]{8,})\b", "[REDACTED]", cleaned)
+    return cleaned
+
+
 class AllModelsFailedError(RuntimeError):
     """Raised when every configured LLM provider fails."""
 
@@ -106,7 +124,8 @@ class SafeLLM:
                     print(f"  [using {name}] {errors[-1]}")
                 return reply
             except Exception as e:
-                errors.append(f"{name} failed: {type(e).__name__}: {str(e)[:150]}")
+                safe_err = redact_secrets(str(e))
+                errors.append(f"{name} failed: {type(e).__name__}: {safe_err[:300]}")
         raise AllModelsFailedError("All models failed:\n" + "\n".join(errors))
 
     def invoke(self, messages):

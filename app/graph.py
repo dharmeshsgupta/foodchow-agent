@@ -519,9 +519,45 @@ def _is_charge_dispute(messages, model_flag: bool) -> bool:
     return any(kw in text for kw in _DISPUTE_KEYWORDS)
 
 
+_TICKET_OFFER_RE = re.compile(
+    r"(?:"
+    r"(?:would you like|do you want|want me|like me|need me|shall i|should i|can i|could i|may i|do you need me|prefer me|if you(?:'d| would)? like|if you want|let me know|feel free|happy to|i can|we can)"
+    r".*\b(?:create|open|raise|log|make|file|submit|escalate|send)\b.*\bticket\b"
+    r"|(?:would you like|do you want|want|need|shall i|should i|can i|let me know if.*)\b.*?\ba (?:support )?ticket\b"
+    r"|.*\b(?:create|open|raise|log|make|file|submit)\b.*\bticket\b.*\?\s*$"
+    r"|.*(?:टिकट|ટિકિટ).*(?:बना|खोल|चाह|કર|ખોલ|બનાવ).*[?？]?\s*$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _strip_ticket_offer_sentences(text: str) -> str:
+    kept_lines = []
+    for raw_line in text.splitlines():
+        if not raw_line.strip():
+            kept_lines.append("")
+            continue
+        sentences = re.split(r"(?<=[.!?।])\s+", raw_line.strip())
+        kept_sents = [
+            s
+            for s in sentences
+            if s
+            and (
+                re.search(r"\bTKT-\d+\b", s)
+                or not _TICKET_OFFER_RE.search(s)
+            )
+        ]
+        if kept_sents:
+            kept_lines.append(" ".join(kept_sents))
+    joined = "\n".join(kept_lines)
+    joined = re.sub(r"\n{3,}", "\n\n", joined)
+    return joined.strip()
+
+
 def _strip_resolved_question(text: str) -> str:
     cleaned = re.sub(r"\s*is it resolved[?.!]*\s*", " ", text, flags=re.IGNORECASE)
-    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    return _strip_ticket_offer_sentences(cleaned)
 
 
 def _turn_has_failed_verification(messages) -> bool:
