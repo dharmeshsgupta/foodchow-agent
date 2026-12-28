@@ -1,0 +1,55 @@
+services:
+  mock_api:
+    build: .
+    command: ["uvicorn", "mock_api.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "8001:8001"
+    env_file:
+      - .env
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  support_api:
+    build: .
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      FOODCHOW_MOCK_API_URL: http://mock_api:8001
+      FOODCHOW_DB_PATH: /data/foodchow.db
+      FOODCHOW_CHROMA_DIR: /data/chroma_db
+      FOODCHOW_LOG_PATH: /data/logs/turns.jsonl
+      HF_HOME: /data/hf_cache
+    volumes:
+      - foodchow_data:/data
+    depends_on:
+      mock_api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 300s
+
+  streamlit_ui:
+    build: .
+    command: ["streamlit", "run", "ui/streamlit_app.py", "--server.address", "0.0.0.0", "--server.port", "8501", "--server.headless", "true"]
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    environment:
+      FOODCHOW_SUPPORT_API_URL: http://support_api:8000
+    depends_on:
+      support_api:
+        condition: service_healthy
+
+volumes:
+  foodchow_data:
+

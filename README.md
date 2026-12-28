@@ -206,6 +206,15 @@ Open **3 terminals** inside `foodchow-agent` and start the services in this orde
 ```
 **What you should see:** `Local URL: http://localhost:8501` and your browser opens the dashboard. In the left sidebar, a green box says `Support API online (port 8000)`.
 
+### Or Run All Three with Docker Compose (Windows / macOS / Linux)
+Make sure `.env` exists (copied from `.env.example` with your API key) and Docker Desktop is running:
+```powershell
+docker compose up --build
+```
+- Open `http://localhost:8501` in your browser (`mock_api` runs on `8001`, `support_api` on `8000`, `streamlit_ui` on `8501`).
+- Conversation checkpoints, tickets, Chroma index, Hugging Face cache, and turn logs persist in the `foodchow_data` Docker volume (`/data`).
+- Stop with `Ctrl+C` or `docker compose down`.
+
 ---
 
 ## 6. How to Use It
@@ -357,6 +366,9 @@ foodchow-agent/
 ├── scripts/               # demo.py and evaluate.py (--offline or live)
 ├── tests/                 # 82 pytest tests
 ├── docs/architecture.md   # Component architecture notes
+├── Dockerfile             # Container image (Python 3.12 + uv + CPU PyTorch + app deps)
+├── docker-compose.yml     # Runs mock_api (:8001), support_api (:8000), streamlit_ui (:8501)
+├── .dockerignore          # Excludes .env, .venv, DBs, logs, and local scratch files
 ├── .env.example           # Empty template for .env
 ├── pytest.ini             # Pytest settings
 └── requirements.txt       # Python package dependencies
