@@ -341,5 +341,3 @@ Measured against the repo prompts, tool schemas, and a 6-turn (`24`-message) cha
 - **Future Work:**
   - Persist mock restaurant/order/menu/device tables in SQLite/Postgres and add real user authentication.
   - Capture exact provider token usage (`include_raw=True` / callbacks) for structured triage calls too.
-#   f o o d c h o w - a g e n t  
- 
