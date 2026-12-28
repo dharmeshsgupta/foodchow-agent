@@ -300,6 +300,8 @@ def test_7_demo_offline_no_retrieval_score_and_readme_localhost():
     assert "MIN_SCORE" not in proc.stdout
     assert "(0.88)" not in proc.stdout
 
-    readme = (root / "README.md").read_text(encoding="utf-8")
+    readme_bytes = (root / "README.md").read_bytes()
+    assert b"\x00" not in readme_bytes
+    readme = readme_bytes.decode("utf-8")
     assert "streamlit.exe run ui/streamlit_app.py --server.address localhost" in readme
 
