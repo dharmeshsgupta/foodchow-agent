@@ -22,7 +22,7 @@ flowchart TD
     classify -->|"says_fixed == true"| close["close<br/>('Glad it is resolved...')"]
     classify -->|"category == 'other'"| offtopic["offtopic<br/>('I can only help with FoodChow...')"]
     classify -->|"pos / kds / printer"| devices["devices specialist<br/>(13 tools, plan max 4 checks)"]
-    classify -->|"online_ordering / menu"| ordering["ordering specialist<br/>(9 tools, plan max 4 checks)"]
+    classify -->|"online_ordering / menu"| ordering["ordering specialist<br/>(11 tools, plan max 4 checks)"]
     classify -->|"payment"| payments["payments specialist<br/>(12 tools, plan max 4 checks)"]
     classify -->|"setup / account"| account["account specialist<br/>(3 tools, plan max 4 checks)"]
     devices & ordering & payments & account -->|"has tool_calls"| tools["run_tools<br/>Pass 1: check_permission + interrupt<br/>Pass 2: act + verify via read tool"]
@@ -45,6 +45,32 @@ flowchart TD
 | `account` specialist | `Gemini` (`gemini-3.1-flash-lite` via `GEMINI_MODEL`) | `Groq` (`openai/gpt-oss-120b` via `GROQ_MODEL`) -> `Hugging Face` (`openai/gpt-oss-120b`) |
 
 Providers without an API key in `.env` are skipped automatically, and the trace shows which model answered each step (and any earlier failure, with keys redacted).
+
+### Assignment Requirements & Bonus Coverage
+
+| Core Requirement | Status | How It Works |
+| --- | --- | --- |
+| **Agentic Support (all 16 categories)** | Implemented | Handles POS, KDS, printers, online ordering, menus, payments/refunds, setup, and accounts via diagnostic investigation and follow-ups (`app/graph.py`) |
+| **Real Knowledge Base / RAG** | Implemented | Splits `19` Markdown KB articles into `76` chunks, embeds locally (`paraphrase-multilingual-MiniLM-L12-v2`), indexes in Chroma (`chroma_db/`), enforces `MIN_SCORE` (`app/rag.py`) |
+| **Tools & Mock Backend** | Implemented | `20` `@tool` functions over HTTP to FastAPI `mock_api` (`port 8001`), covering reads, test print, sync/KDS retries, menu updates, refunds, and tickets (`app/tools.py`, `mock_api/main.py`) |
+| **Conversation Memory** | Implemented | SQLite thread persistence (`SqliteSaver` in `foodchow.db`) plus `trim_messages_at_user_boundary()` (`8` recent user/final answers + full current turn) |
+| **Permissions & Controlled Actions** | Implemented | Python-enforced `check_permission()` (`staff` blocked from refunds, manager confirm `<= 500` Rs, `support_approval` `> 500` Rs, restaurant isolation, human-only ticket tool) (`app/permissions.py`) |
+| **Human Handoff & Escalations** | Implemented | Code-enforced rules for security, payment disputes, `critical POS outage` (`urgent`), `2x` fail / `2x` verify fail, `6` rounds, backend failure, low confidence, and refund approval with full ticket context |
+| **Failure Handling & Guardrails** | Implemented | `3x` read backoff retries, `0` action retries, handles timeout/503/invalid JSON/invalid response/conflict, fixed localized `"backend failure"` reply, and never states ungrounded facts |
+| **Plan, Act & Verify Loop** | Implemented | Logs a <=4-step plan before the first tool call (no extra LLM call), post-verifies actions with the matching read tool, and caps turns at `6` tool rounds |
+
+| Bonus Feature | Status | Implementation |
+| --- | --- | --- |
+| **Multi-Agent + Multi-LLM Orchestration** | Implemented | Supervisor (`classify`) + 4 scoped specialists (`devices`, `ordering`, `payments`, `account`) with role-ordered `Groq`, `Gemini`, and `Hugging Face` fallbacks |
+| **Evaluation Framework** | Implemented | `18` structured cases in `eval/scenarios.json` scored by `scripts/evaluate.py` (`--offline` or live) |
+| **Tracing & Observability** | Implemented | Per-turn JSONL logs (`logs/turns.jsonl`), optional LangSmith tracing, and live Trace View in Streamlit showing model, KB scores, tools, permissions, and plan/verify steps |
+| **Role-Based Permissions** | Implemented | `staff` (`U1`), `manager` (`U2`/`U3`), and `support` (`S1`) enforced on both tools (`app/permissions.py`) and API endpoints (`app/main.py`) |
+| **Confidence Scoring** | Implemented | Computes `high` / `medium` / `low` from top KB score (forced `low` on backend failures), returned by API and shown in UI |
+| **Automatic Retries & Cooldown** | Implemented | `3`-try read backoff (`app/tools.py`) plus `5`-minute model cooldown after timeout/`504`/`429`/`402` with skipped-model fallback (`app/config.py`) |
+| **Multilingual Support** | Implemented | Language detection and localized fixed messages for **English**, **Hindi**, and **Gujarati** (`app/graph.py`, `app/main.py`) |
+| **Web-Based Support Dashboard** | Implemented | Streamlit app (`ui/streamlit_app.py`) with user switcher, chat, Approve/Reject buttons, confidence/specialist/token captions, and wrapped Trace View |
+| **Human Agent Handoff Interface** | Implemented | `Tickets (Support)` tab + `POST /tickets/{ticket_id}/reply` lets support (`S1`) inspect full context, reply directly into the customer's chat, and mark tickets `resolved` |
+| **Cost & Token Optimization** | Implemented | Scoped tool schemas (`-39.9%` to `-77.2%` per call), user-boundary history trimming (`-66.7%`), and per-turn + cumulative token tracking |
 
 ---
 
@@ -304,11 +330,11 @@ curl -X POST http://127.0.0.1:8001/actions/execute-refund/1025
 
 | Command (Windows / macOS & Linux) | Needs API Key & Internet? | What it does |
 | --- | --- | --- |
-| Windows: `.\.venv\Scripts\pytest.exe -v`<br/>macOS/Linux: `.venv/bin/pytest -v` | **No** (fake LLM & fake embeddings; LangSmith forced off) | Runs all `79` unit, API, live-server, UI (`AppTest`), and graph tests. |
+| Windows: `.\.venv\Scripts\pytest.exe -v`<br/>macOS/Linux: `.venv/bin/pytest -v` | **No** (fake LLM & fake embeddings; LangSmith forced off) | Runs all `82` unit, API, live-server, UI (`AppTest`), and graph tests. |
 | Windows: `.\.venv\Scripts\python.exe scripts/demo.py --offline`<br/>macOS/Linux: `.venv/bin/python scripts/demo.py --offline` | **No** (fake LLM & fake search) | Runs all 13 demo scenarios (24 runs) and prints tool calls, permissions, and results. |
 | Windows: `.\.venv\Scripts\python.exe scripts/evaluate.py --offline`<br/>macOS/Linux: `.venv/bin/python scripts/evaluate.py --offline` | **No** (fake LLM & fake search) | Checks all 18 scenarios in `eval/scenarios.json` and prints PASS/FAIL + total score. |
 | Windows: `.\.venv\Scripts\python.exe scripts/demo.py`<br/>macOS/Linux: `.venv/bin/python scripts/demo.py` | **Yes** (`GOOGLE_API_KEY` + internet) | Runs the `20`-question retrieval test (`MIN_SCORE`) plus all 13 demo scenarios with live LLM & embeddings. |
-| Windows: `.\.venv\Scripts\python.exe scripts/evaluate.py`<br/>macOS/Linux: `.venv/bin/python scripts/evaluate.py` | **Yes** (`GOOGLE_API_KEY` + internet) | Scores all 18 `eval/scenarios.json` cases against the live LLM & embeddings. |
+| Windows: `.\.venv\Scripts\python.exe scripts/evaluate.py --delay 6`<br/>macOS/Linux: `.venv/bin/python scripts/evaluate.py --delay 6` | **Yes** (`GOOGLE_API_KEY` + internet) | Scores all 18 `eval/scenarios.json` cases against the live LLM & embeddings (`--delay` avoids free-tier burst limits). |
 
 ---
 
@@ -329,7 +355,7 @@ foodchow-agent/
 ├── foodchow_mock_data/    # Committed JSON mock data (9 tables), 19 KB articles, 20 eval Qs
 ├── eval/scenarios.json    # 18 evaluation scenarios
 ├── scripts/               # demo.py and evaluate.py (--offline or live)
-├── tests/                 # 79 pytest tests
+├── tests/                 # 82 pytest tests
 ├── docs/architecture.md   # Component architecture notes
 ├── .env.example           # Empty template for .env
 ├── pytest.ini             # Pytest settings

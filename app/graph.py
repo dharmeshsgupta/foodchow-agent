@@ -165,8 +165,8 @@ SPECIALIST_TOOLS = {
 SPECIALIST_PROMPTS = {
     "devices": (
         "You are the FoodChow Devices specialist (POS, KDS, printers). "
-        "Check restaurant/outlet IDs first if unclear. For printer issues, call BOTH get_printer_status and get_last_successful_print. "
-        "For previous-order questions, call get_recent_orders. Never claim test print, sync, or KDS succeeded unless verified."
+        "Use get_order for order checks, get_recent_orders for previous orders, and both get_printer_status + get_last_successful_print for printers. "
+        "Never claim test print, sync, or KDS succeeded unless verified."
     ),
     "ordering": (
         "You are the FoodChow Ordering & Menu specialist (online ordering, menu, KDS, POS). "
@@ -340,6 +340,34 @@ def _find_printer_missing_last_print(messages) -> str | None:
     for pid in checked_printers:
         if pid not in last_print_checked:
             return pid
+    return None
+
+
+def _find_order_status_missing_full_order(messages) -> str | None:
+    """Return order_id if get_order_status ran in this turn without get_order."""
+    human_indices = [i for i, m in enumerate(messages) if m.type == "human"]
+    if not human_indices:
+        return None
+    start = human_indices[-1]
+    seen_full = set()
+    status_orders = []
+    for m in messages[start + 1 :]:
+        if m.type != "tool":
+            continue
+        try:
+            payload = json.loads(m.content) if isinstance(m.content, str) else {}
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict) or "error" in payload or "not_found" in payload:
+            continue
+        oid = payload.get("order_id")
+        if m.name == "get_order" and oid:
+            seen_full.add(str(oid))
+        elif m.name == "get_order_status" and oid:
+            status_orders.append(str(oid))
+    for oid in status_orders:
+        if oid not in seen_full:
+            return oid
     return None
 
 
@@ -1205,9 +1233,25 @@ Help articles:
                             extra_reason = "backend failure"
                         extra_notes.append(f"get_last_successful_print({missing_pid}) result: {lp_text}")
 
+                    # Safeguard 3b: order check called get_order_status without get_order (e.g. S02)
+                    missing_full_oid = _find_order_status_missing_full_order(state["messages"]) if state.get("category") == "pos" else None
+                    if missing_full_oid:
+                        try:
+                            full_res = TOOL_MAP["get_order"].invoke({"order_id": missing_full_oid}, config)
+                        except Exception as e:
+                            full_res = {"error": f"{type(e).__name__}: {e}"}
+                        full_text = json.dumps(full_res)
+                        extra_trace.append(f"tool: get_order({{'order_id': {missing_full_oid!r}}}) -> {full_text[:200]}")
+                        extra_permissions.append(
+                            {"tool": "get_order", "args": {"order_id": missing_full_oid}, "level": "allow", "decision": "allowed"}
+                        )
+                        if "error" in full_res:
+                            extra_reason = "backend failure"
+                        extra_notes.append(f"get_order({missing_full_oid}) result: {full_text}")
+
                     if extra_notes:
                         joined_notes = "\n".join(extra_notes)
-                        header = f"[Payment check for order {missing_oid}]" if (not missing_ded and not missing_pid and missing_oid) else "[Additional diagnostic tool results]"
+                        header = f"[Payment check for order {missing_oid}]" if (not missing_ded and not missing_pid and not missing_full_oid and missing_oid) else "[Additional diagnostic tool results]"
                         note = (
                             f"\n\n{header}\n{joined_notes}\n"
                             "Answer using ONLY exact facts returned in tool results above. Never state facts not present in tool results."

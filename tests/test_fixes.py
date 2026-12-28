@@ -751,3 +751,22 @@ def test_s04b_no_tools_refusal_and_s05_text_only_after_get_menu_status():
     r5b = g5.invoke(Command(resume={"approved": True, "role": "manager"}), cfg5)
     assert any(m.type == "tool" and m.name == "mark_item_sold_out" for m in r5b["messages"])
     assert DATA["menus"]["O1"]["items"][0]["online_available"] is False
+
+    # 3. S02: model calls get_order_status("1024") instead of get_order("1024") -> code also runs get_order("1024")
+    def s02_os_agent(m):
+        if any(msg.type == "tool" for msg in m):
+            return AIMessage(content="Checked order 1024 status and payment.")
+        return AIMessage(content="", tool_calls=[{"name": "get_order_status", "args": {"order_id": "1024"}, "id": "os1"}])
+
+    g2os = build_graph(
+        llm_client=FakeLLM(
+            lambda m: Triage(category="pos", search_query="POS not syncing order stuck", says_not_fixed=False, says_fixed=False, payment_dispute=False),
+            s02_os_agent,
+        ),
+        checkpointer=InMemorySaver(),
+        search_fn=_fake_search,
+        min_score_fn=lambda: 0.35,
+    )
+    r2os = g2os.invoke({"messages": [("user", "Order #1024 is stuck")]}, _config("U2", "s02_os"))
+    p_tools = {p["tool"] for p in r2os["permission_decisions"]}
+    assert {"get_order_status", "get_order", "get_payment_status"} <= p_tools
