@@ -166,7 +166,11 @@ def _build_turn_response(
         {"id": a.get("id"), "score": round(float(a.get("score", 0.0)), 4)}
         for a in (result.get("articles") or [])
     ]
-    confidence = compute_confidence(articles, min_score)
+    confidence = (
+        "low"
+        if result.get("escalate_reason") == "backend failure"
+        else compute_confidence(articles, min_score)
+    )
     log_entry = {
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "thread_id": thread_id,
@@ -377,7 +381,11 @@ def create_app(
             "category": values.get("category"),
             "specialist": values.get("specialist"),
             "language": values.get("language", "en"),
-            "confidence": compute_confidence(values.get("articles"), resolve_min_score()),
+            "confidence": (
+                "low"
+                if values.get("escalate_reason") == "backend failure"
+                else compute_confidence(values.get("articles"), resolve_min_score())
+            ),
             "token_totals": _sum_tokens(values.get("token_usage", [])),
             "tickets": values.get("tickets") or {},
             "pending_approval": pending,

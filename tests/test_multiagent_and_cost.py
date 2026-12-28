@@ -160,20 +160,26 @@ def test_trim_messages_at_user_boundary_never_cuts_mid_turn(monkeypatch):
     ]
     trimmed = trim_messages_at_user_boundary(msgs, max_messages=6)
     assert trimmed[0].type == "human"
-    assert trimmed[0].content == "Turn 3"
-    assert len(trimmed) == 5
+    assert trimmed[0].content == "Turn 1"
+    # Keeps earlier user + final answers (no tool calls) from Turn 1-3, plus Turn 4
+    assert [m.content for m in trimmed] == ["Turn 1", "Reply 1", "Turn 2", "Reply 2", "Turn 3", "Reply 3", "Turn 4"]
+    assert all(not getattr(m, "tool_calls", None) and m.type != "tool" for m in trimmed[:-1])
 
-    # If the last single turn itself has > max_messages, keep from the last HumanMessage onward
+    # Keep full current turn (including its tool calls & tool messages) plus earlier clean history
     long_last = [
         HumanMessage("Old"),
+        AIMessage(content="", tool_calls=[{"name": "get_order", "args": {"order_id": "1023"}, "id": "old1"}]),
+        ToolMessage(content="{}", tool_call_id="old1", name="get_order"),
         AIMessage("Old reply"),
         HumanMessage("Current"),
         AIMessage(content="", tool_calls=[{"name": "get_order", "args": {"order_id": "1024"}, "id": "3"}]),
         ToolMessage(content="{}", tool_call_id="3", name="get_order"),
     ]
     trimmed2 = trim_messages_at_user_boundary(long_last, max_messages=2)
-    assert trimmed2[0].type == "human"
-    assert trimmed2[0].content == "Current"
+    assert [m.type for m in trimmed2] == ["human", "ai", "human", "ai", "tool"]
+    assert trimmed2[0].content == "Old"
+    assert trimmed2[1].content == "Old reply"
+    assert trimmed2[2].content == "Current"
 
     # End-to-end graph trimming with MAX_HISTORY_MESSAGES = 3
     monkeypatch.setattr(app_config, "MAX_HISTORY_MESSAGES", 3)

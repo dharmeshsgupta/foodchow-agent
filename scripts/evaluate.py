@@ -133,7 +133,7 @@ class _OfflineScenarioLLM:
                     tool_calls=[
                         {"name": "get_restaurant", "args": {}, "id": "c1"},
                         {"name": "get_menu_status", "args": {"outlet_id": "O1"}, "id": "c2"},
-                        {"name": "publish_menu", "args": {"outlet_id": "O1"}, "id": "c3"},
+                        {"name": "mark_item_sold_out", "args": {"outlet_id": "O1", "item_name": "Paneer Tikka"}, "id": "c3"},
                     ],
                 )
             if "pos at vesu" in last_human and not turn_tools:
@@ -259,7 +259,9 @@ def evaluate_scenarios(
 
                 actual_category = out.get("category")
                 actual_articles = [a.get("id") for a in (out.get("articles") or [])]
-                actual_tools = [m.name for m in out.get("messages", []) if m.type == "tool"]
+                tool_msg_names = [m.name for m in out.get("messages", []) if m.type == "tool" and getattr(m, "name", None)]
+                perm_tool_names = [p.get("tool") for p in (out.get("permission_decisions") or []) if p.get("tool")]
+                actual_tools = list(dict.fromkeys(tool_msg_names + perm_tool_names))
                 tickets = list_tickets(app_config.TICKET_DB_PATH)
                 actual_escalated = len(tickets) > 0
                 actual_reason = tickets[-1]["reason"] if tickets else None

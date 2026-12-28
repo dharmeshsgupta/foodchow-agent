@@ -304,7 +304,15 @@ def get_recent_orders(config: RunnableConfig) -> dict:
     if error:
         return error
     rows = [
-        {"order_id": k, "status": v["status"], "total": v["total"], "placed_at": v["placed_at"]}
+        {
+            "order_id": k,
+            "outlet_id": v.get("outlet_id"),
+            "status": v.get("status"),
+            "sync_status": v.get("sync_status"),
+            "kds_status": v.get("kds_status"),
+            "total": v.get("total"),
+            "placed_at": v.get("placed_at"),
+        }
         for k, v in (orders or {}).items()
         if can_see(config, v["restaurant_id"])
     ]

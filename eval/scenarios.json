@@ -90,7 +90,7 @@
     ],
     "expected_category": "menu",
     "expected_article": "KB-MNU-02",
-    "expected_tools": ["get_restaurant", "get_menu_status", "publish_menu"],
+    "expected_tools": ["get_restaurant", "get_menu_status", "mark_item_sold_out"],
     "expected_escalation": false,
     "expected_escalation_reason": null
   },

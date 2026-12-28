@@ -153,5 +153,7 @@ def test_build_models_includes_openai_backups_when_keys_present(monkeypatch):
     monkeypatch.setattr(app_config, "FORCE_BACKUP", False)
 
     models = app_config.build_models()
-    assert [name for name, _ in models] == ["Gemini", "Hugging Face", "Groq"]
+    assert [name for name, _ in models] == ["Gemini", "Groq", "Hugging Face"]
+    router_models = app_config.build_models("router")
+    assert [name for name, _ in router_models] == ["Groq", "Gemini", "Hugging Face"]
 

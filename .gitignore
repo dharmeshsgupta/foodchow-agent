@@ -3,6 +3,7 @@ __pycache__/
 *.pyo
 .venv/
 .env
+check_models.py
 chroma_db/
 *.db
 *.db-*

@@ -14,7 +14,15 @@
 3. **Supervisor, Specialists & Permission Rules (`app/graph.py`, `app/permissions.py`, `app/config.py`)**
    - `classify()` acts as supervisor, routing to one of four specialists (`devices`, `ordering`, `payments`, `account`) with scoped tools (`SPECIALIST_TOOLS`) and short domain prompts (`SPECIALIST_PROMPTS`).
    - `trim_messages_at_user_boundary()` keeps only the recent `MAX_HISTORY_MESSAGES` (`8`) cut on a `HumanMessage` boundary; `extract_token_usage()` records per-turn and cumulative tokens.
-   - `SafeLLM` tries Gemini (`GEMINI_MODEL`, default `gemini-3.1-flash-lite`), then Hugging Face, then Groq (`openai/gpt-oss-120b`), cleaning Gemini fields with `text_only()` for backup models.
+   - `SafeLLM` orchestrates models per role via `get_llm(role)` and records which model answered each step (plus any earlier failures, with keys redacted via `redact_secrets()`) into `trace`, keeping Gemini's `InMemoryRateLimiter` (`0.2 req/s`) and `text_only()` cleanup for OpenAI-compatible providers. Providers without a key in `.env` are skipped; passing `llm_client` to `build_graph()` routes all roles to that client.
+
+| Role | Model | Backup |
+| --- | --- | --- |
+| `classify` (router) | `Groq` (`openai/gpt-oss-20b` via `GROQ_ROUTER_MODEL`) | `Gemini` (`gemini-3.1-flash-lite`) -> `Hugging Face` (`openai/gpt-oss-120b`) |
+| `devices` specialist | `Gemini` (`gemini-3.1-flash-lite` via `GEMINI_MODEL`) | `Groq` (`openai/gpt-oss-120b` via `GROQ_MODEL`) -> `Hugging Face` (`openai/gpt-oss-120b`) |
+| `ordering` specialist | `Gemini` (`gemini-3.1-flash-lite` via `GEMINI_MODEL`) | `Groq` (`openai/gpt-oss-120b` via `GROQ_MODEL`) -> `Hugging Face` (`openai/gpt-oss-120b`) |
+| `payments` specialist | `Gemini` (`gemini-3.1-flash-lite` via `GEMINI_MODEL`) | `Groq` (`openai/gpt-oss-120b` via `GROQ_MODEL`) -> `Hugging Face` (`openai/gpt-oss-120b`) |
+| `account` specialist | `Gemini` (`gemini-3.1-flash-lite` via `GEMINI_MODEL`) | `Groq` (`openai/gpt-oss-120b` via `GROQ_MODEL`) -> `Hugging Face` (`openai/gpt-oss-120b`) |
    - `check_permission()` enforces rules in Python across all specialists: staff cannot refund, managers confirm up to `500` rupees, refunds over `500` rupees need `support_approval`, and sync/KDS/menu changes need confirmation.
    - `run_tools()` collects all `interrupt(...)` approvals in Pass 1 before running any tool in Pass 2, verifies every successful action via its matching read tool (`ACTION_VERIFY_MAP`), counts verification failures toward 2-strike escalation, and stops at `MAX_TOOL_ROUNDS = 6` with a ticket.
    - `_build_turn_plan()` logs up to 4 checks into `trace` before the first tool call of a turn without an extra model call.

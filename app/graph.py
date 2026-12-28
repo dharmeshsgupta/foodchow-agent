@@ -15,7 +15,7 @@ from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
 
 import app.config as app_config
-from app.config import get_llm
+from app.config import get_llm, redact_secrets
 from app.permissions import check_permission
 from app.rag import DATA, get_min_score, search_kb
 from app.tools import (
@@ -62,6 +62,9 @@ class Triage(BaseModel):
     ] = Field(
         description=(
             "'other' = not about FoodChow restaurant software. Orders, bills and refunds are FoodChow topics. "
+            "Any kitchen screen / KDS / kitchen not receiving online orders problem MUST be 'kds' (never 'online_ordering'). "
+            "Checking an order number (unless asking about payment/refund) or a stuck/pending order MUST be 'pos'. "
+            "A sold-out item still showing online or available MUST be 'menu'. "
             "Refund requests are always 'payment', never 'online_ordering'. "
             "'account_security' = hacked account, unknown login, or account deletion. "
             "A short follow-up keeps the earlier topic."
@@ -129,6 +132,8 @@ SPECIALIST_TOOLS = {
         get_restaurant,
         get_outlet,
         get_menu_status,
+        get_kds_status,
+        get_pos_status,
         get_order,
         get_order_status,
         get_recent_orders,
@@ -165,7 +170,7 @@ SPECIALIST_PROMPTS = {
     ),
     "ordering": (
         "You are the FoodChow Ordering & Menu specialist (online ordering, menu items, stock, prices). "
-        "Check outlet and menu status before answering; use publish_menu or mark_item_sold_out when needed."
+        "Check outlet, menu, KDS, or POS status before answering; use publish_menu or mark_item_sold_out when needed."
     ),
     "payments": (
         "You are the FoodChow Payments & Refunds specialist. "
@@ -180,16 +185,33 @@ SPECIALIST_PROMPTS = {
 
 
 def trim_messages_at_user_boundary(messages: list, max_messages: int = 8) -> list:
-    """Keep only recent messages sent to the LLM, always cutting at a human message boundary."""
-    if len(messages) <= max_messages:
-        return list(messages)
-    cutoff = len(messages) - max_messages
+    """Keep up to max_messages earlier user messages and final answers (no tool calls), plus the full current turn."""
     human_indices = [i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"]
     if not human_indices:
-        return list(messages[cutoff:])
-    candidates = [i for i in human_indices if i >= cutoff]
-    cut_idx = candidates[0] if candidates else human_indices[-1]
-    return list(messages[cut_idx:])
+        clean = [
+            m
+            for m in messages
+            if getattr(m, "type", None) == "human"
+            or (getattr(m, "type", None) == "ai" and not getattr(m, "tool_calls", None))
+        ]
+        return clean[-max_messages:] if max_messages > 0 else []
+
+    current_start = human_indices[-1]
+    earlier_clean = [
+        m
+        for m in messages[:current_start]
+        if getattr(m, "type", None) == "human"
+        or (getattr(m, "type", None) == "ai" and not getattr(m, "tool_calls", None))
+    ]
+    if max_messages <= 0:
+        kept_earlier = []
+    elif len(earlier_clean) <= max_messages:
+        kept_earlier = earlier_clean
+    else:
+        tail = earlier_clean[-max_messages:]
+        first_h = next((i for i, m in enumerate(tail) if getattr(m, "type", None) == "human"), None)
+        kept_earlier = tail[first_h:] if first_h is not None else []
+    return kept_earlier + list(messages[current_start:])
 
 
 def estimate_tokens(text: str) -> int:
@@ -247,16 +269,17 @@ def get_sqlite_checkpointer(db_path: Path | str | None = None) -> SqliteSaver:
     return saver
 
 
-def _find_stuck_order_missing_payment(messages) -> str | None:
-    """Return an order_id checked in this turn that looks stuck/pending/not confirmed without payment check."""
+def _find_order_missing_payment(messages) -> str | None:
+    """Return an order_id that needs get_payment_status called in code (stuck order or explicit payment query)."""
     human_indices = [i for i, m in enumerate(messages) if m.type == "human"]
     if not human_indices:
         return None
     start = human_indices[-1]
     user_text = str(messages[start].text).lower()
     user_mentions_stuck = any(w in user_text for w in ("stuck", "pending", "not confirmed", "unconfirmed"))
+    user_asks_payment = _is_payment_query(messages) and not _user_asked_for_refund(messages)
 
-    stuck_orders = []
+    candidate_orders = list(re.findall(r"\b\d{4}\b", user_text)) if user_asks_payment else []
     payment_checked = set()
     for m in messages[start + 1 :]:
         if m.type != "tool":
@@ -265,20 +288,26 @@ def _find_stuck_order_missing_payment(messages) -> str | None:
             payload = json.loads(m.content) if isinstance(m.content, str) else {}
         except Exception:
             payload = {}
-        if not isinstance(payload, dict) or "error" in payload or "not_found" in payload:
+        if not isinstance(payload, dict):
+            continue
+        if m.name == "get_payment_status":
+            oid = payload.get("order_id") or payload.get("not_found")
+            if oid:
+                payment_checked.add(str(oid))
+            continue
+        if "error" in payload or "not_found" in payload:
             continue
         oid = payload.get("order_id")
         if m.name in ("get_order", "get_order_status") and oid:
             if (
-                payload.get("status") in ("pending", "failed")
+                user_asks_payment
+                or payload.get("status") in ("pending", "failed")
                 or payload.get("sync_status") == "not_synced"
                 or user_mentions_stuck
             ):
-                stuck_orders.append(str(oid))
-        elif m.name == "get_payment_status" and oid:
-            payment_checked.add(str(oid))
+                candidate_orders.append(str(oid))
 
-    for oid in stuck_orders:
+    for oid in candidate_orders:
         if oid not in payment_checked:
             return oid
     return None
@@ -358,6 +387,18 @@ TICKET_NOTE_TEMPLATES = {
     "gu": "મેં આ FoodChow સપોર્ટ ટીમને મોકલી દીધું છે. ટિકિટ {ticket_id} ({reason}).",
 }
 
+BACKEND_FAILURE_MESSAGES = {
+    "en": "I could not reach the FoodChow system, so I could not complete this check.",
+    "hi": "मैं FoodChow सिस्टम तक नहीं पहुँच सका, इसलिए मैं यह जाँच पूरी नहीं कर सका।",
+    "gu": "હું FoodChow સિસ્ટમ સુધી પહોંચી શક્યો નહીં, તેથી હું આ તપાસ પૂરી કરી શક્યો નહીં.",
+}
+
+KDS_ONLINE_OFF_FIRST_SENTENCES = {
+    "en": "Kitchen display (KDS) has receive_online_orders set to false, so the kitchen is not receiving online orders.",
+    "hi": "किचन डिस्प्ले (KDS) में receive_online_orders बंद (false) है, इसलिए किचन को ऑनलाइन ऑर्डर नहीं मिल रहे हैं।",
+    "gu": "કિચન ડિસ્પ્લે (KDS) માં receive_online_orders બંધ (false) છે, તેથી કિચનને ઓનલાઈન ઓર્ડર મળી રહ્યા નથી.",
+}
+
 
 def detect_language(text: str, model_lang: str = "en", fallback: str = "en") -> str:
     for ch in text:
@@ -392,6 +433,96 @@ def _user_asked_for_human(messages) -> bool:
 def _user_asked_for_refund(messages) -> bool:
     text = _last_human_text(messages).lower()
     return any(k in text for k in ("refund", "money back", "रिफंड", "पैसे वापस", "રિफંડ", "પૈસા પાછા"))
+
+
+def _is_payment_query(messages) -> bool:
+    text = _last_human_text(messages).lower()
+    return any(
+        k in text
+        for k in (
+            "payment",
+            "paid",
+            "refund",
+            "money back",
+            "deducted",
+            "charged",
+            "dispute",
+            "transaction",
+            "txn",
+            "upi",
+            "razorpay",
+            "payu",
+            "wrong amount",
+            "पेमेंट",
+            "भुगतान",
+            "रिफंड",
+            "પેમેન્ટ",
+            "રિફંડ",
+        )
+    )
+
+
+def _is_sold_out_online_issue(messages) -> bool:
+    text = _last_human_text(messages).lower()
+    has_sold_out = any(k in text for k in ("sold out", "sold_out", "out of stock"))
+    has_online_or_menu = any(k in text for k in ("online", "available", "menu", "order", "showing", "shows"))
+    return has_sold_out and has_online_or_menu
+
+
+def _is_order_check_or_stuck(messages) -> bool:
+    text = _last_human_text(messages).lower()
+    if any(k in text for k in ("printer", "प्रिंटर", "પ્રિન્ટર")):
+        return False
+    if "stuck" in text:
+        return True
+    if "previous order" in text or "last order" in text:
+        return True
+    if re.search(r"\border\s*#?\s*\d{4}\b", text):
+        return True
+    if re.search(r"\b\d{4}\b", text) and "order" in text:
+        return True
+    return False
+
+
+def _is_kds_issue(messages) -> bool:
+    text = _last_human_text(messages).lower()
+    if "printer" in text or "प्रिंटर" in text or "પ્રિન્ટર" in text:
+        return False
+    if any(k in text for k in ("kds", "kitchen screen", "kitchen display", "किचन स्क्रीन", "કિચન સ્ક્રીન")):
+        return True
+    if any(k in text for k in ("kitchen", "किचन", "રસોડ", "કિચન")):
+        return any(k in text for k in ("order", "orders", "receiv", "online", "appear", "ऑर्डर", "ઓર્ડર"))
+    return False
+
+
+def _kds_online_orders_disabled(messages) -> bool:
+    human_indices = [i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"]
+    start = human_indices[-1] + 1 if human_indices else 0
+    for m in messages[start:]:
+        if getattr(m, "type", None) != "tool":
+            continue
+        try:
+            payload = json.loads(m.content) if isinstance(m.content, str) else {}
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict) and payload.get("receive_online_orders") is False:
+            return True
+    return False
+
+
+def _ensure_kds_disabled_first(reply, lang: str):
+    text = str(getattr(reply, "text", "") or "").strip()
+    first_sentence = re.split(r"(?<=[.!?।])\s+|\n", text, maxsplit=1)[0].lower() if text else ""
+    if "receive_online_orders" in first_sentence and "false" in first_sentence:
+        return reply
+    prefix = KDS_ONLINE_OFF_FIRST_SENTENCES.get(lang, KDS_ONLINE_OFF_FIRST_SENTENCES["en"])
+    new_content = f"{prefix}\n\n{text}" if text else prefix
+    return AIMessage(
+        content=new_content,
+        id=getattr(reply, "id", None),
+        usage_metadata=getattr(reply, "usage_metadata", None),
+        response_metadata=getattr(reply, "response_metadata", None) or {},
+    )
 
 
 def _find_eligible_unexecuted_refund(messages) -> str | None:
@@ -628,8 +759,24 @@ PRIORITY = {
 }
 
 
+def _format_llm_trace_lines(llm_obj, step_name: str) -> list[str]:
+    pop_fn = getattr(llm_obj, "pop_run_traces", None)
+    if callable(pop_fn):
+        events = pop_fn()
+        lines = []
+        for ev in events:
+            line = f"model({step_name}): {ev['model']}"
+            if ev.get("failed"):
+                line += " | failed before: " + "; ".join(ev["failed"])
+            lines.append(redact_secrets(line))
+        if lines:
+            return lines
+    model_name = getattr(llm_obj, "model_name", None) or getattr(llm_obj, "model", None) or type(llm_obj).__name__
+    return [redact_secrets(f"model({step_name}): {model_name}")]
+
+
 def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn=None, db_path=None):
-    resolve_llm = (lambda: llm_client) if llm_client is not None else get_llm
+    resolve_llm = (lambda role="specialist": llm_client) if llm_client is not None else get_llm
     kb_search = search_fn or search_kb
     min_score = min_score_fn or get_min_score
 
@@ -638,17 +785,31 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
             (
                 "system",
                 "You classify support chats of FoodChow, a restaurant software company. Classify the LAST user message. "
-                "Note: refund requests are always category='payment' (never 'online_ordering'). "
+                "Note: kitchen screen / KDS / kitchen not receiving online orders problems MUST be category='kds' (never 'online_ordering'). "
+                "Checking an order number (unless payment/refund) or a stuck order MUST be category='pos'. "
+                "A sold-out item still showing online or available MUST be category='menu'. "
+                "Refund requests are always category='payment' (never 'online_ordering'). "
                 "payment_dispute is true ONLY when the user says a charge is wrong (charged twice or wrong amount). "
                 "A refund request or 'money deducted but order not confirmed' is NOT a payment_dispute (set payment_dispute=false).",
             ),
             ("human", transcript(state["messages"])),
         ]
-        triage = resolve_llm().with_structured_output(Triage).invoke(classify_messages)
+        router_llm = resolve_llm("router")
+        if hasattr(router_llm, "pop_run_traces"):
+            router_llm.pop_run_traces()
+        triage = router_llm.with_structured_output(Triage).invoke(classify_messages)
+        model_trace_lines = _format_llm_trace_lines(router_llm, "classify")
         classify_tokens = extract_token_usage(triage, classify_messages)
         category = triage.category
-        if _user_asked_for_refund(state["messages"]) and category != "account_security":
-            category = "payment"
+        if category != "account_security":
+            if _user_asked_for_refund(state["messages"]) or _is_payment_query(state["messages"]):
+                category = "payment"
+            elif _is_kds_issue(state["messages"]):
+                category = "kds"
+            elif _is_sold_out_online_issue(state["messages"]):
+                category = "menu"
+            elif _is_order_check_or_stuck(state["messages"]):
+                category = "pos"
         specialist = CATEGORY_TO_SPECIALIST.get(category, "devices")
         lang = detect_language(
             _last_human_text(state["messages"]),
@@ -678,7 +839,10 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
             "failed_attempts": failed,
             "escalate_reason": reason,
             "token_usage": [classify_tokens],
-            "trace": [f"classify: {category} -> {specialist} ({lang}) | search: {triage.search_query} | found: {found}"],
+            "trace": [
+                f"classify: {category} -> {specialist} ({lang}) | search: {triage.search_query} | found: {found}",
+                *model_trace_lines,
+            ],
         }
         if triage.says_fixed:
             out["weak_turns"] = 0
@@ -694,7 +858,7 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
         system = f"""{domain_rules}
 Logged-in user: {user['name']} ({user['role']}).
 Rules:
-- Use only tool results and help articles. If a tool returns error or not_found, say so; never guess.
+- Use ONLY exact values returned by tool results and help articles. Never guess, invent, or state any ID, status, amount, method, transaction ID, timestamp, or fact that does not appear in a tool result. If a tool returns error or not_found, say so.
 - Say "verified" ONLY when an action result includes verification="verified". If verification="failed", explain that the change could not be confirmed.
 - Call create_support_ticket only if the user asks for a human.
 - If help articles are weak and you need more details before calling a tool, ask one short follow-up question.
@@ -704,11 +868,14 @@ Rules:
 Help articles:
 {articles}"""
         recent_messages = trim_messages_at_user_boundary(state["messages"], app_config.MAX_HISTORY_MESSAGES)
-        bound = resolve_llm().bind_tools(domain_tools)
+        spec_llm = resolve_llm(specialist_name)
+        if hasattr(spec_llm, "pop_run_traces"):
+            spec_llm.pop_run_traces()
+        bound = spec_llm.bind_tools(domain_tools)
         sent_messages = [SystemMessage(content=system)] + recent_messages
         reply = bound.invoke(sent_messages)
+        extra_trace = _format_llm_trace_lines(spec_llm, specialist_name)
         tokens_list = [extract_token_usage(reply, sent_messages, extra_tools=domain_tools)]
-        extra_trace = []
         extra_permissions = []
         extra_reason = state.get("escalate_reason", "")
 
@@ -726,7 +893,7 @@ Help articles:
                     ],
                 )
             else:
-                missing_oid = _find_stuck_order_missing_payment(state["messages"])
+                missing_oid = _find_order_missing_payment(state["messages"])
                 if missing_oid:
                     try:
                         payment_res = TOOL_MAP["get_payment_status"].invoke({"order_id": missing_oid}, config)
@@ -744,17 +911,21 @@ Help articles:
                     payment_note = (
                         f"\n\n[Payment check for order {missing_oid}]\n"
                         f"get_payment_status result: {pay_text}\n"
-                        f"Compare this payment status with order {missing_oid}'s order/sync status and explain the comparison clearly to the user."
+                        f"Answer using ONLY exact facts returned in tool results above (order/payment status, amount, method, transaction_id). Never state facts not present in tool results."
                     )
                     followup_messages = [SystemMessage(content=system + payment_note)] + recent_messages
                     reply = bound.invoke(followup_messages)
+                    extra_trace.extend(_format_llm_trace_lines(spec_llm, specialist_name))
                     tokens_list.append(extract_token_usage(reply, followup_messages, extra_tools=domain_tools))
 
         if getattr(reply, "tool_calls", None) and _count_turn_tool_rounds(state["messages"]) == 0:
             plan_steps = _build_turn_plan(specialist_name, reply, reply.tool_calls)
             extra_trace.insert(0, "plan: " + " | ".join(plan_steps[:4]))
-        elif not getattr(reply, "tool_calls", None) and _turn_has_failed_verification(state["messages"]):
-            reply = _sanitize_unverified_claim(reply)
+        elif not getattr(reply, "tool_calls", None):
+            if _turn_has_failed_verification(state["messages"]):
+                reply = _sanitize_unverified_claim(reply)
+            if _kds_online_orders_disabled(state["messages"]):
+                reply = _ensure_kds_disabled_first(reply, state.get("language", "en"))
 
         out = {"messages": [reply], "token_usage": tokens_list}
         if extra_trace:
@@ -836,7 +1007,7 @@ Help articles:
                 reason = "backend failure"
             if result.get("conflict"):
                 reason = "conflicting payment information"
-            if terminals and all(t["status"] == "offline" for t in terminals):
+            if state.get("category") == "pos" and terminals and all(t["status"] == "offline" for t in terminals):
                 reason = "critical POS outage"
             text = json.dumps(result)
             messages.append(ToolMessage(content=text, tool_call_id=call["id"], name=name))
@@ -899,7 +1070,11 @@ Help articles:
         template = TICKET_NOTE_TEMPLATES.get(lang, TICKET_NOTE_TEMPLATES["en"])
         note = template.format(ticket_id=tickets[reason], reason=reason)
         last = messages[-1]
-        if last.type == "ai":
+        if reason == "backend failure":
+            fixed_body = BACKEND_FAILURE_MESSAGES.get(lang, BACKEND_FAILURE_MESSAGES["en"])
+            content = f"{fixed_body}\n\n{note}"
+            reply = AIMessage(content=content, id=last.id) if last.type == "ai" else AIMessage(content=content)
+        elif last.type == "ai":
             cleaned = _strip_resolved_question(last.text)
             reply = AIMessage(content=f"{cleaned}\n\n{note}" if cleaned else note, id=last.id)
         else:

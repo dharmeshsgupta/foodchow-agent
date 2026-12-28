@@ -336,3 +336,161 @@ def test_all_models_fail_prints_each_models_real_error_without_keys(monkeypatch,
     assert "[REDACTED]" in out
     assert fake_google_key not in out
     assert fake_groq_key not in out
+
+
+def test_memory_keeps_previous_tool_turn_user_and_final_answer_plus_current_turn():
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from app.graph import trim_messages_at_user_boundary
+
+    # Simulate 2 earlier tool-heavy turns (each > 4 messages) + current turn with active tool call/result
+    messages = [
+        HumanMessage("Order 1024 is stuck"),
+        AIMessage(content="", tool_calls=[{"name": "get_order", "args": {"order_id": "1024"}, "id": "t1"}]),
+        ToolMessage(content='{"order_id": "1024", "status": "pending"}', tool_call_id="t1", name="get_order"),
+        AIMessage(content="", tool_calls=[{"name": "get_payment_status", "args": {"order_id": "1024"}, "id": "t2"}]),
+        ToolMessage(content='{"order_id": "1024", "status": "success"}', tool_call_id="t2", name="get_payment_status"),
+        AIMessage("Order 1024 is pending sync while payment succeeded."),
+        HumanMessage("What about my previous order?"),
+        AIMessage(content="", tool_calls=[{"name": "get_recent_orders", "args": {}, "id": "t3"}]),
+        ToolMessage(content='{"orders": []}', tool_call_id="t3", name="get_recent_orders"),
+        AIMessage("Your previous order is 1023 (completed)."),
+        HumanMessage("Retry sync for 1024"),
+        AIMessage(content="", tool_calls=[{"name": "retry_order_sync", "args": {"order_id": "1024"}, "id": "t4"}]),
+        ToolMessage(content='{"status": "success"}', tool_call_id="t4", name="retry_order_sync"),
+    ]
+    trimmed = trim_messages_at_user_boundary(messages, max_messages=8)
+    # Earlier tool turns are kept as (user, final AI) without tool calls; full current turn is kept
+    assert [m.content for m in trimmed[:4]] == [
+        "Order 1024 is stuck",
+        "Order 1024 is pending sync while payment succeeded.",
+        "What about my previous order?",
+        "Your previous order is 1023 (completed).",
+    ]
+    assert [m.type for m in trimmed[4:]] == ["human", "ai", "tool"]
+    assert trimmed[4].content == "Retry sync for 1024"
+
+
+def test_critical_pos_outage_only_when_category_is_pos():
+    # O2 (Vesu) has all POS terminals offline. Asking a KDS or payment question that checks O2 POS
+    # must NOT raise "critical POS outage" unless category == "pos".
+    def kds_classify(messages):
+        return Triage(
+            category="kds",
+            search_query="kitchen online orders",
+            says_not_fixed=False,
+            says_fixed=False,
+            payment_dispute=False,
+        )
+
+    def pos_checking_agent(messages):
+        if messages[-1].type == "tool":
+            return AIMessage(content="Checked Vesu KDS and POS.")
+        return AIMessage(content="", tool_calls=[{"name": "get_pos_status", "args": {"outlet_id": "O2"}, "id": "o2_p"}])
+
+    g_kds = build_graph(
+        llm_client=FakeLLM(kds_classify, pos_checking_agent),
+        checkpointer=InMemorySaver(),
+        search_fn=_fake_search,
+        min_score_fn=lambda: 0.35,
+    )
+    res_kds = g_kds.invoke(
+        {"messages": [("user", "Vesu kitchen is not receiving online orders")]},
+        _config("U2", "o2_kds"),
+    )
+    assert res_kds["category"] == "kds"
+    assert res_kds["escalate_reason"] != "critical POS outage"
+    assert list_tickets() == []
+
+    # Same O2 POS check with category="pos" MUST raise critical POS outage (urgent)
+    g_pos = build_graph(
+        llm_client=FakeLLM(
+            lambda m: Triage(category="pos", search_query="pos offline", says_not_fixed=False, says_fixed=False, payment_dispute=False),
+            pos_checking_agent,
+        ),
+        checkpointer=InMemorySaver(),
+        search_fn=_fake_search,
+        min_score_fn=lambda: 0.35,
+    )
+    res_pos = g_pos.invoke(
+        {"messages": [("user", "POS at Vesu is offline")]},
+        _config("U2", "o2_pos"),
+    )
+    assert res_pos["escalate_reason"] == "critical POS outage"
+    assert len(list_tickets()) == 1
+    assert list_tickets()[0]["priority"] == "urgent"
+
+
+def test_get_recent_orders_returns_outlet_sync_and_kds_status():
+    from app.rag import DATA
+    from app.tools import get_recent_orders
+
+    res = get_recent_orders.invoke({}, {"configurable": {"user": {"id": "U2", **DATA["users"]["U2"]}}})
+    assert "orders" in res and len(res["orders"]) > 0
+    for row in res["orders"]:
+        assert {"order_id", "outlet_id", "status", "sync_status", "kds_status", "total", "placed_at"} <= set(row.keys())
+    o1024 = next(r for r in res["orders"] if r["order_id"] == "1024")
+    assert o1024["outlet_id"] == "O1"
+    assert o1024["sync_status"] == "not_synced"
+    assert o1024["kds_status"] == "not_sent"
+
+
+def test_payment_status_query_calls_get_payment_status_in_code_and_classifier_rules():
+    seen_prompts = []
+
+    def bad_classifier(messages):
+        # Deliberately return wrong category "online_ordering" or "other"
+        return Triage(
+            category="online_ordering",
+            search_query="test",
+            says_not_fixed=False,
+            says_fixed=False,
+            payment_dispute=False,
+        )
+
+    def lazy_agent(messages):
+        seen_prompts.append(messages[0].content)
+        return AIMessage(content="Checked payment.")
+
+    g = build_graph(
+        llm_client=FakeLLM(bad_classifier, lazy_agent),
+        checkpointer=InMemorySaver(),
+        search_fn=_fake_search,
+        min_score_fn=lambda: 0.35,
+    )
+
+    # 1. Payment status query calls get_payment_status in code even when model doesn't call tools
+    res_pay = g.invoke(
+        {"messages": [("user", "What is the payment status of order 1023?")]},
+        _config("U2", "pay1023"),
+    )
+    assert res_pay["category"] == "payment"
+    assert any("get_payment_status({'order_id': '1023'})" in ln for ln in res_pay["trace"])
+    assert "UPI-88231023" in seen_prompts[-1]
+
+    # 2. Order number / stuck order -> category "pos" even if model guessed online_ordering
+    res_ord = g.invoke({"messages": [("user", "Check order 1024")]}, _config("U2", "ord1024"))
+    assert res_ord["category"] == "pos"
+
+    res_stuck = g.invoke({"messages": [("user", "Order is stuck")]}, _config("U2", "stuck1"))
+    assert res_stuck["category"] == "pos"
+
+    # 3. Sold-out item still online -> category "menu"
+    res_menu = g.invoke(
+        {"messages": [("user", "Paneer Tikka is sold out but still showing online")]},
+        _config("U2", "menu1"),
+    )
+    assert res_menu["category"] == "menu"
+
+
+def test_evaluate_counts_permission_decisions_and_s05_uses_mark_item_sold_out():
+    import json
+    from scripts.evaluate import DEFAULT_SCENARIOS_PATH
+
+    scenarios = json.loads(DEFAULT_SCENARIOS_PATH.read_text(encoding="utf-8"))
+    s05 = next(s for s in scenarios if s["id"] == "S05_sold_out_item_online")
+    assert "mark_item_sold_out" in s05["expected_tools"]
+
+    # Check evaluate.py source counts tools from permission_decisions
+    from pathlib import Path
+    eval_src = Path(__file__).resolve().parent.parent / "scripts" / "evaluate.py"
+    assert "permission_decisions" in eval_src.read_text(encoding="utf-8")

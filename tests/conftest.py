@@ -40,6 +40,7 @@ def isolated_state(tmp_path, monkeypatch):
     ):
         monkeypatch.setenv(var, "false")
     langsmith_utils.get_env_var.cache_clear()
+    app_config.clear_model_cooldowns()
     saved_data = copy.deepcopy(DATA)
     saved_fail = FAIL["mode"]
     monkeypatch.setattr(app_config, "TICKET_DB_PATH", tmp_path / "test_tickets.db")

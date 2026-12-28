@@ -34,6 +34,18 @@ flowchart TD
     offtopic --> END
 ```
 
+### Multi-LLM Orchestration by Role
+
+| Role | Model | Backup |
+| --- | --- | --- |
+| `classify` (router) | `Groq` (`openai/gpt-oss-20b` via `GROQ_ROUTER_MODEL`) | `Gemini` (`gemini-3.1-flash-lite`) -> `Hugging Face` (`openai/gpt-oss-120b`) |
+| `devices` specialist | `Gemini` (`gemini-3.1-flash-lite` via `GEMINI_MODEL`) | `Groq` (`openai/gpt-oss-120b` via `GROQ_MODEL`) -> `Hugging Face` (`openai/gpt-oss-120b`) |
+| `ordering` specialist | `Gemini` (`gemini-3.1-flash-lite` via `GEMINI_MODEL`) | `Groq` (`openai/gpt-oss-120b` via `GROQ_MODEL`) -> `Hugging Face` (`openai/gpt-oss-120b`) |
+| `payments` specialist | `Gemini` (`gemini-3.1-flash-lite` via `GEMINI_MODEL`) | `Groq` (`openai/gpt-oss-120b` via `GROQ_MODEL`) -> `Hugging Face` (`openai/gpt-oss-120b`) |
+| `account` specialist | `Gemini` (`gemini-3.1-flash-lite` via `GEMINI_MODEL`) | `Groq` (`openai/gpt-oss-120b` via `GROQ_MODEL`) -> `Hugging Face` (`openai/gpt-oss-120b`) |
+
+Providers without an API key in `.env` are skipped automatically, and the trace shows which model answered each step (and any earlier failure, with keys redacted).
+
 ---
 
 ## 2. What to Install First
@@ -105,10 +117,12 @@ cp .env.example .env
 
 | Variable | Required? | Default | What it does & where to get it |
 | --- | --- | --- | --- |
-| `GOOGLE_API_KEY` | **Required*** | — | Primary Gemini LLM key. Get a free key from Google AI Studio (`https://aistudio.google.com/apikey`). |
+| `GOOGLE_API_KEY` | **Required*** | — | Primary specialist LLM key (and router backup). Get a free key from Google AI Studio (`https://aistudio.google.com/apikey`). |
 | `HF_TOKEN` | Optional* | — | Backup LLM (`openai/gpt-oss-120b` via Hugging Face Router). Create at Hugging Face (`https://huggingface.co/settings/tokens`). |
-| `GROQ_API_KEY` | Optional* | — | Second backup LLM (`openai/gpt-oss-120b` via Groq). Create at Groq Console (`https://console.groq.com/keys`). |
+| `GROQ_API_KEY` | Optional* | — | Primary router LLM (`GROQ_ROUTER_MODEL`) and specialist backup (`GROQ_MODEL`). Create at Groq Console (`https://console.groq.com/keys`). |
 | `GEMINI_MODEL` | Optional | `gemini-3.1-flash-lite` | Gemini model name passed to `ChatGoogleGenerativeAI`. |
+| `GROQ_ROUTER_MODEL` | Optional | `openai/gpt-oss-20b` | Groq model used first by `classify` (router). |
+| `GROQ_MODEL` | Optional | `openai/gpt-oss-120b` | Groq backup model used by the 4 specialists. |
 | `FOODCHOW_MOCK_API_URL` | Optional | `http://127.0.0.1:8001` | Base URL where agent tools call the Mock FoodChow API. |
 | `FOODCHOW_SUPPORT_API_URL` | Optional | `http://127.0.0.1:8000` | Base URL where the Streamlit dashboard calls the Support API. |
 | `FOODCHOW_DATA_DIR` | Optional | `foodchow_mock_data` | Directory holding `data/` JSON files, `knowledge/` articles, and `eval/`. |
@@ -122,6 +136,8 @@ cp .env.example .env
 | `LANGSMITH_TRACING` | Optional | off | Set to `true` to trace live LangChain/LangGraph runs. Always forced off in `pytest`. |
 | `LANGSMITH_API_KEY` | Optional | — | LangSmith key (`https://smith.langchain.com` -> Settings -> API Keys). Needed only when `LANGSMITH_TRACING=true`. |
 | `LANGSMITH_PROJECT` | Optional | default | Project name in LangSmith (for example `foodchow-agent`). |
+| `LANGSMITH_AGENT_ID` | Optional | — | Optional LangSmith agent identifier tag. |
+| `LANGSMITH_AGENT_ENVIRONMENT` | Optional | — | Optional LangSmith environment tag (for example `local`). |
 
 *\*At least one of `GOOGLE_API_KEY`, `HF_TOKEN`, or `GROQ_API_KEY` is required for live chat, live `demo.py`, and live `evaluate.py`. Running `pytest` or `--offline` scripts uses fake models and needs no API key.*
 
@@ -288,7 +304,7 @@ curl -X POST http://127.0.0.1:8001/actions/execute-refund/1025
 
 | Command (Windows / macOS & Linux) | Needs API Key & Internet? | What it does |
 | --- | --- | --- |
-| Windows: `.\.venv\Scripts\pytest.exe -v`<br/>macOS/Linux: `.venv/bin/pytest -v` | **No** (fake LLM & fake embeddings; LangSmith forced off) | Runs all `61` unit, API, live-server, UI (`AppTest`), and graph tests. |
+| Windows: `.\.venv\Scripts\pytest.exe -v`<br/>macOS/Linux: `.venv/bin/pytest -v` | **No** (fake LLM & fake embeddings; LangSmith forced off) | Runs all `67` unit, API, live-server, UI (`AppTest`), and graph tests. |
 | Windows: `.\.venv\Scripts\python.exe scripts/demo.py --offline`<br/>macOS/Linux: `.venv/bin/python scripts/demo.py --offline` | **No** (fake LLM & fake search) | Runs all 13 demo scenarios (24 runs) and prints tool calls, permissions, and results. |
 | Windows: `.\.venv\Scripts\python.exe scripts/evaluate.py --offline`<br/>macOS/Linux: `.venv/bin/python scripts/evaluate.py --offline` | **No** (fake LLM & fake search) | Checks all 18 scenarios in `eval/scenarios.json` and prints PASS/FAIL + total score. |
 | Windows: `.\.venv\Scripts\python.exe scripts/demo.py`<br/>macOS/Linux: `.venv/bin/python scripts/demo.py` | **Yes** (`GOOGLE_API_KEY` + internet) | Runs the `20`-question retrieval test (`MIN_SCORE`) plus all 13 demo scenarios with live LLM & embeddings. |
@@ -302,7 +318,7 @@ curl -X POST http://127.0.0.1:8001/actions/execute-refund/1025
 ```text
 foodchow-agent/
 ├── app/
-│   ├── config.py          # .env loading, defaults, SafeLLM (Gemini -> HF -> Groq fallback)
+│   ├── config.py          # .env loading, defaults, role-based SafeLLM (Groq/Gemini/HF fallback)
 │   ├── rag.py             # Loads 19 KB-*.md articles, builds Chroma index, computes MIN_SCORE
 │   ├── tools.py           # 20 @tool functions calling mock_api + SQLite tickets table
 │   ├── permissions.py     # Code-enforced role, confirm, and REFUND_LIMIT = 500 rules
@@ -313,7 +329,7 @@ foodchow-agent/
 ├── foodchow_mock_data/    # Committed JSON mock data (9 tables), 19 KB articles, 20 eval Qs
 ├── eval/scenarios.json    # 18 evaluation scenarios
 ├── scripts/               # demo.py and evaluate.py (--offline or live)
-├── tests/                 # 61 pytest tests
+├── tests/                 # 67 pytest tests
 ├── docs/architecture.md   # Component architecture notes
 ├── .env.example           # Empty template for .env
 ├── pytest.ini             # Pytest settings
