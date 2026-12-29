@@ -164,9 +164,10 @@ SPECIALIST_TOOLS = {
 
 SPECIALIST_PROMPTS = {
     "devices": (
-        "You are the FoodChow Devices specialist (POS, KDS, printers). "
-        "Use get_order for order checks, get_recent_orders for previous orders, and both get_printer_status + get_last_successful_print for printers. "
-        "Never claim test print, sync, or KDS succeeded unless verified."
+        "FoodChow Devices specialist (POS, KDS, printers). "
+        "Always check tools first: get_order for orders, get_recent_orders for previous, "
+        "get_printer_status + get_last_successful_print for printers, get_restaurant + get_kds_status for KDS. "
+        "Never claim actions succeeded unless verified."
     ),
     "ordering": (
         "You are the FoodChow Ordering & Menu specialist (online ordering, menu, KDS, POS). "
@@ -369,6 +370,55 @@ def _find_order_status_missing_full_order(messages) -> str | None:
         if oid not in seen_full:
             return oid
     return None
+
+
+def _match_outlet_from_restaurant(messages, rest_payload: dict) -> str | None:
+    if not isinstance(rest_payload, dict) or "error" in rest_payload or "not_found" in rest_payload:
+        return None
+    outlets = rest_payload.get("outlets")
+    if not isinstance(outlets, dict) or not outlets:
+        rid = rest_payload.get("restaurant_id")
+        outlets = {
+            oid: o.get("name", "")
+            for oid, o in DATA.get("outlets", {}).items()
+            if o.get("restaurant_id") == rid
+        }
+    if not outlets:
+        return None
+    text = _last_human_text(messages).lower()
+    for oid, oname in outlets.items():
+        if (oname and str(oname).lower() in text) or str(oid).lower() in text:
+            return str(oid)
+    if len(outlets) == 1:
+        return str(next(iter(outlets)))
+    return None
+
+
+def _find_outlet_tool_missing_checks(messages, target_tool: str) -> tuple[bool, bool, str | None]:
+    """Return (need_target, need_restaurant, known_outlet_id) if target_tool hasn't run this turn."""
+    human_indices = [i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"]
+    start = human_indices[-1] + 1 if human_indices else 0
+    saw_restaurant = False
+    known_outlet = None
+    for m in messages[start:]:
+        if getattr(m, "type", None) != "tool":
+            continue
+        if m.name == target_tool:
+            return False, False, None
+        try:
+            payload = json.loads(m.content) if isinstance(m.content, str) else {}
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict) or "error" in payload or "not_found" in payload:
+            continue
+        if m.name == "get_restaurant":
+            saw_restaurant = True
+            matched = _match_outlet_from_restaurant(messages, payload)
+            if matched:
+                known_outlet = matched
+        elif payload.get("outlet_id"):
+            known_outlet = str(payload["outlet_id"])
+    return True, (not saw_restaurant), known_outlet
 
 
 def _find_missing_deducted_checks(messages) -> tuple[str | None, list[str]]:
@@ -1036,8 +1086,11 @@ def build_graph(llm_client=None, checkpointer=None, search_fn=None, min_score_fn
         elif category == "menu" and _is_sold_out_online_issue(state["messages"]) and "sold out" not in search_query.lower():
             search_query = "Sold-out item still showing as available sold out"
         elif category == "pos" and not _is_payment_query(state["messages"]):
+            last_lower = _last_human_text(state["messages"]).lower()
             hist_lower = transcript(state["messages"], 6).lower()
-            if "stuck" in hist_lower and "sync" not in search_query.lower() and "pos" not in search_query.lower():
+            if "offline" in last_lower and "offline" not in search_query.lower():
+                search_query = "POS offline all terminals offline"
+            elif "stuck" in hist_lower and "sync" not in search_query.lower() and "pos" not in search_query.lower():
                 search_query = "POS not syncing order stuck"
         articles = kb_search(search_query)
         failed = 0 if triage.says_fixed else state.get("failed_attempts", 0) + int(triage.says_not_fixed)
@@ -1084,7 +1137,8 @@ Rules:
 - Call create_support_ticket only if the user asks for a human.
 - If help articles are weak and you need more details before calling a tool, ask one short follow-up question.
 - After giving a fix or steps (when NOT escalating), ask: "Is it resolved?" Never ask "Is it resolved?" if escalating.
-- Reply in the user's language, short and clear. Mention the article ID used.
+- Reply ONLY in { {'hi': 'Hindi', 'gu': 'Gujarati'}.get(state.get('language'), 'English') }, short and clear. Mention the article ID used.
+- If the user names an outlet, call get_restaurant to find its ID. Never ask the user for an outlet ID.
 
 Help articles:
 {articles}"""
@@ -1099,6 +1153,7 @@ Help articles:
         tokens_list = [extract_token_usage(reply, sent_messages, extra_tools=domain_tools)]
         extra_permissions = []
         extra_reason = state.get("escalate_reason", "")
+        kds_online_off = _kds_online_orders_disabled(state["messages"])
 
         if not getattr(reply, "tool_calls", None):
             refund_oid = _find_eligible_unexecuted_refund(state["messages"])
@@ -1249,6 +1304,50 @@ Help articles:
                             extra_reason = "backend failure"
                         extra_notes.append(f"get_order({missing_full_oid}) result: {full_text}")
 
+                    # Safeguard 3c: KDS or POS-offline issue answered without checking get_kds_status / get_pos_status
+                    outlet_target_tool = None
+                    if state.get("category") == "kds":
+                        outlet_target_tool = "get_kds_status"
+                    elif state.get("category") == "pos" and "offline" in _last_human_text(state["messages"]).lower():
+                        outlet_target_tool = "get_pos_status"
+                    if outlet_target_tool and not extra_notes:
+                        need_target, need_rest, target_oid = _find_outlet_tool_missing_checks(state["messages"], outlet_target_tool)
+                        if need_target:
+                            if need_rest:
+                                try:
+                                    rest_res = TOOL_MAP["get_restaurant"].invoke({}, config)
+                                except Exception as e:
+                                    rest_res = {"error": f"{type(e).__name__}: {e}"}
+                                rest_text = json.dumps(rest_res)
+                                extra_trace.append(f"tool: get_restaurant({{}}) -> {rest_text[:200]}")
+                                extra_permissions.append(
+                                    {"tool": "get_restaurant", "args": {}, "level": "allow", "decision": "allowed"}
+                                )
+                                if isinstance(rest_res, dict) and "error" in rest_res:
+                                    extra_reason = "backend failure"
+                                extra_notes.append(f"get_restaurant() result: {rest_text}")
+                                if not target_oid:
+                                    target_oid = _match_outlet_from_restaurant(state["messages"], rest_res)
+                            if target_oid:
+                                try:
+                                    target_res = TOOL_MAP[outlet_target_tool].invoke({"outlet_id": target_oid}, config)
+                                except Exception as e:
+                                    target_res = {"error": f"{type(e).__name__}: {e}"}
+                                target_text = json.dumps(target_res)
+                                extra_trace.append(f"tool: {outlet_target_tool}({{'outlet_id': {target_oid!r}}}) -> {target_text[:200]}")
+                                extra_permissions.append(
+                                    {"tool": outlet_target_tool, "args": {"outlet_id": target_oid}, "level": "allow", "decision": "allowed"}
+                                )
+                                if isinstance(target_res, dict) and "error" in target_res:
+                                    extra_reason = "backend failure"
+                                elif outlet_target_tool == "get_kds_status" and isinstance(target_res, dict) and target_res.get("receive_online_orders") is False:
+                                    kds_online_off = True
+                                elif outlet_target_tool == "get_pos_status" and isinstance(target_res, dict):
+                                    terminals = target_res.get("terminals") or []
+                                    if terminals and all(t.get("status") == "offline" for t in terminals):
+                                        extra_reason = "critical POS outage"
+                                extra_notes.append(f"{outlet_target_tool}({target_oid}) result: {target_text}")
+
                     if extra_notes:
                         joined_notes = "\n".join(extra_notes)
                         header = f"[Payment check for order {missing_oid}]" if (not missing_ded and not missing_pid and not missing_full_oid and missing_oid) else "[Additional diagnostic tool results]"
@@ -1272,7 +1371,7 @@ Help articles:
         elif not getattr(reply, "tool_calls", None):
             if _turn_has_failed_verification(state["messages"]):
                 reply = _sanitize_unverified_claim(reply)
-            if state.get("category") == "kds" and _kds_online_orders_disabled(state["messages"]):
+            if state.get("category") == "kds" and (kds_online_off or _kds_online_orders_disabled(state["messages"])):
                 reply = _ensure_kds_disabled_first(reply, state.get("language", "en"))
 
         out = {"messages": [reply], "token_usage": tokens_list}
