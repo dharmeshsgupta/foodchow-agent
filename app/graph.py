@@ -498,7 +498,7 @@ def _find_sold_out_item_needing_action(messages) -> tuple[str, str] | None:
     for oid, items in reversed(menu_results):
         candidates = [
             it for it in items
-            if it.get("stock") == "sold_out" and it.get("online_available") is True and it.get("name")
+            if it.get("stock") == "sold_out" and it.get("online_available") is True and it.get("name") and it["name"].lower() in user_text
         ]
         if not candidates:
             continue
