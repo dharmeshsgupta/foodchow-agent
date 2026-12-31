@@ -1,6 +1,6 @@
 # FoodChow AI Support Agent
 
-A restaurant support assistant built with Python, FastAPI, LangChain, LangGraph, Gemini (with optional Hugging Face and Groq fallbacks), Chroma, SQLite, and Streamlit.
+A restaurant support assistant built with a Python, FastAPI, LangChain, LangGraph, Gemini (with optional Hugging Face and Groq fallbacks), Chroma, SQLite, and Streamlit.
 
 > Extra design notes are in [docs/architecture.md](docs/architecture.md).
 
